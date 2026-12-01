@@ -118,10 +118,12 @@ const (
 	// drops.
 	passtMTU = 65520
 
+	// LINT.IfChange(passt_mac)
 	// passtMAC is the MAC address of passt. It matches PasstMAC in
 	// runsc/gofer/net/passt.go, which netgofer sets as the destination MAC
 	// address on Ethernet frames sent to passt.
 	passtMAC = "02:02:02:02:02:03"
+	// LINT.ThenChange(../../test/passt/passt_test.go:passt_mac)
 
 	// maxPasstOutputBytes bounds diagnostic output captured from passt.
 	maxPasstOutputBytes = 64 << 10
