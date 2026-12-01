@@ -562,6 +562,37 @@ func TestValidationFail(t *testing.T) {
 			},
 			error: "netgofer and network-proxy-path flags cannot both be set",
 		},
+		{
+			name: "passt-binary:relative",
+			flags: map[string]string{
+				"passt-binary": "passt",
+			},
+			error: "passt-binary must be an absolute path",
+		},
+		{
+			name: "passt-binary+netgofer",
+			flags: map[string]string{
+				"passt-binary": "/usr/bin/passt",
+				"netgofer":     "proxy",
+			},
+			error: "passt-binary and netgofer flags cannot both be set",
+		},
+		{
+			name: "passt-binary+network-proxy-path",
+			flags: map[string]string{
+				"passt-binary":       "/usr/bin/passt",
+				"network-proxy-path": "/run/netproxy.sock",
+			},
+			error: "passt-binary and network-proxy-path flags cannot both be set",
+		},
+		{
+			name: "passt-binary+xdp",
+			flags: map[string]string{
+				"passt-binary":     "/usr/bin/passt",
+				"EXPERIMENTAL-xdp": "ns",
+			},
+			error: "passt-binary flag is incompatible with XDP",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			testFlags := flag.NewFlagSet("test", flag.ContinueOnError)
@@ -798,6 +829,11 @@ func TestOverrideAllowlist(t *testing.T) {
 		{
 			flag:  "network-proxy-path",
 			value: "/run/netproxy.sock",
+			error: "flag override disabled",
+		},
+		{
+			flag:  "passt-binary",
+			value: "/tmp/passt",
 			error: "flag override disabled",
 		},
 		{
