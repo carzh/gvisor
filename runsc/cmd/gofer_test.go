@@ -19,6 +19,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	specs "github.com/opencontainers/runtime-spec/specs-go"
@@ -163,6 +164,27 @@ func TestResolveSymlinksLoop(t *testing.T) {
 	}
 	if _, err := sandboxsetup.ResolveSymlinks(root, "loop1"); err == nil {
 		t.Errorf("ResolveSymlinks() should have failed")
+	}
+}
+
+func TestResolveSymlinksDAG(t *testing.T) {
+	root := t.TempDir()
+	// Shallow branching DAG (depth 4, >255 total expansions) must fail on total
+	// symlink traversal budget.
+	if err := os.Symlink(".", filepath.Join(root, "s4")); err != nil {
+		t.Fatalf("os.Symlink(s4) failed: %v", err)
+	}
+	for i := 3; i >= 0; i-- {
+		target := strings.Repeat(fmt.Sprintf("s%d/", i+1), 5) + fmt.Sprintf("s%d", i+1)
+		if err := os.Symlink(target, filepath.Join(root, fmt.Sprintf("s%d", i))); err != nil {
+			t.Fatalf("os.Symlink(s%d) failed: %v", i, err)
+		}
+	}
+	if _, err := sandboxsetup.ResolveSymlinks(root, "s0"); err == nil {
+		t.Error("ResolveSymlinks(dag) succeeded, want total-traversal-limit error")
+	}
+	if _, _, err := sandboxsetup.ResolveSymlinksWithHops(root, "s0"); err == nil {
+		t.Error("ResolveSymlinksWithHops(dag) succeeded, want total-traversal-limit error")
 	}
 }
 

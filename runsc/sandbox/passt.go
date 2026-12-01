@@ -48,8 +48,10 @@ import (
 // reach them (including host services bound to the wildcard address).
 
 var (
-	// passtGuestAddr is the IPv4 address of the sandbox eth0.
-	passtGuestAddr = net.IP{10, 0, 2, 15}
+	// passtGuestIPv4 and passtGuestAddr are the IPv4 address of the sandbox
+	// eth0.
+	passtGuestIPv4 = [4]byte{10, 0, 2, 15}
+	passtGuestAddr = net.IP(passtGuestIPv4[:])
 
 	// passtGateway is the default gateway of the sandbox.
 	passtGateway = net.IP{10, 0, 2, 2}
@@ -131,6 +133,11 @@ const (
 	passtRequirement = "rootless sandbox networking requires passt (https://passt.top) " + config.MinPasstRelease + " or newer"
 )
 
+// PasstGuestIPv4 returns the fixed IPv4 address assigned to eth0 in passt mode.
+func PasstGuestIPv4() [4]byte {
+	return passtGuestIPv4
+}
+
 // ResolvePasstBinary returns the passt binary for a new sandbox, or "" if the
 // sandbox does not use passt mode.
 //
@@ -198,7 +205,9 @@ type passtVersionResult struct {
 	runErr error
 }
 
-func checkPasstVersion(passtBinary string) error {
+// CheckPasstVersion verifies that passtBinary reports at least
+// config.MinPasstRelease.
+func CheckPasstVersion(passtBinary string) error {
 	if err := SetCloExeOnAllFDs(); err != nil {
 		return fmt.Errorf("setting CLOEXEC on all FDs: %w", err)
 	}

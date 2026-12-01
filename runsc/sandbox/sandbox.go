@@ -1215,7 +1215,7 @@ func (s *Sandbox) createSandboxProcess(conf *config.Config, args *Args) error {
 		return err
 	}
 	if passtBinary != "" {
-		if err := checkPasstVersion(passtBinary); err != nil {
+		if err := CheckPasstVersion(passtBinary); err != nil {
 			return err
 		}
 	} else if conf.PasstBinary != "" {

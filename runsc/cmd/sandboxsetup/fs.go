@@ -71,6 +71,13 @@ func CopyFile(dst, src string) error {
 	return err
 }
 
+func pathWithinRoot(cleanRoot, path string) bool {
+	if cleanRoot == "/" {
+		return strings.HasPrefix(path, "/")
+	}
+	return path == cleanRoot || strings.HasPrefix(path, cleanRoot+"/")
+}
+
 // ResolveSymlinks walks 'rel' having 'root' as the root directory. If there
 // are symlinks, they are evaluated relative to 'root' to ensure the end
 // result is the same as if the process was running inside the container.
@@ -79,27 +86,35 @@ func ResolveSymlinks(root, rel string) (string, error) {
 	return path, err
 }
 
+// ResolveSymlinksWithHops is like ResolveSymlinks, and also returns the
+// container-relative path of every symlink traversed along the way.
+func ResolveSymlinksWithHops(root, rel string) (string, []string, error) {
+	cleanRoot := filepath.Clean(root)
+	remaining := uint(255)
+	var symlinks []string
+	path, _, err := resolveSymlinksImpl(cleanRoot, cleanRoot, rel, &remaining, &symlinks)
+	return path, symlinks, err
+}
+
 // resolveSymlinks is like ResolveSymlinks. It also returns the Lstat result of
 // the resolved path, or nil if the path does not exist or is root.
 func resolveSymlinks(root, rel string) (string, os.FileInfo, error) {
-	return resolveSymlinksImpl(root, root, rel, 255)
+	cleanRoot := filepath.Clean(root)
+	remaining := uint(255)
+	return resolveSymlinksImpl(cleanRoot, cleanRoot, rel, &remaining, nil)
 }
 
-func resolveSymlinksImpl(root, base, rel string, followCount uint) (string, os.FileInfo, error) {
-	if followCount == 0 {
-		return "", nil, fmt.Errorf("too many symlinks to follow, path: %q", filepath.Join(base, rel))
-	}
-
+func resolveSymlinksImpl(root, base, rel string, remaining *uint, symlinks *[]string) (string, os.FileInfo, error) {
 	var lastFI os.FileInfo
 	rel = filepath.Clean(rel)
 	for _, name := range strings.Split(rel, string(filepath.Separator)) {
-		if name == "" {
+		if name == "" || name == "." {
 			continue
 		}
 		// Note that Join() resolves things like ".." and returns a
 		// clean path.
 		path := filepath.Join(base, name)
-		if !strings.HasPrefix(path, root) {
+		if !pathWithinRoot(root, path) {
 			// One cannot '..' their way out of root.
 			base = root
 			lastFI = nil
@@ -117,6 +132,15 @@ func resolveSymlinksImpl(root, base, rel string, followCount uint) (string, os.F
 			continue
 		}
 		if fi.Mode()&os.ModeSymlink != 0 {
+			if *remaining == 0 {
+				return "", nil, fmt.Errorf("too many symlinks to follow, path: %q", path)
+			}
+			*remaining--
+			if symlinks != nil {
+				if relPath, err := filepath.Rel(root, path); err == nil && relPath != ".." && !strings.HasPrefix(relPath, "../") {
+					*symlinks = append(*symlinks, filepath.Join("/", relPath))
+				}
+			}
 			link, err := os.Readlink(path)
 			if err != nil {
 				return "", nil, err
@@ -124,7 +148,7 @@ func resolveSymlinksImpl(root, base, rel string, followCount uint) (string, os.F
 			if filepath.IsAbs(link) {
 				base = root
 			}
-			base, lastFI, err = resolveSymlinksImpl(root, base, link, followCount-1)
+			base, lastFI, err = resolveSymlinksImpl(root, base, link, remaining, symlinks)
 			if err != nil {
 				return "", nil, err
 			}

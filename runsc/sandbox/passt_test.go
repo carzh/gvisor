@@ -492,34 +492,34 @@ func TestCheckPasstVersion(t *testing.T) {
 
 	t.Run("minimum release", func(t *testing.T) {
 		exe := useFakePasst(t, rolePasstVersion, childVersionEnv+"=2024_07_26.57a21d2")
-		if err := checkPasstVersion(exe); err != nil {
-			t.Errorf("checkPasstVersion() = %v, want nil", err)
+		if err := CheckPasstVersion(exe); err != nil {
+			t.Errorf("CheckPasstVersion() = %v, want nil", err)
 		}
 	})
 
 	t.Run("release before the minimum", func(t *testing.T) {
 		exe := useFakePasst(t, rolePasstVersion, childVersionEnv+"=2024_06_24.1ee2eca")
-		err := checkPasstVersion(exe)
+		err := CheckPasstVersion(exe)
 		if err == nil || !strings.Contains(err.Error(), "upgrade passt") || !strings.Contains(err.Error(), wantMin) {
-			t.Errorf("checkPasstVersion() = %v, want error containing %q and %q", err, "upgrade passt", wantMin)
+			t.Errorf("CheckPasstVersion() = %v, want error containing %q and %q", err, "upgrade passt", wantMin)
 		}
 	})
 
 	t.Run("version command fails", func(t *testing.T) {
-		err := checkPasstVersion(useFakePasst(t, rolePasstVersion))
+		err := CheckPasstVersion(useFakePasst(t, rolePasstVersion))
 		if err == nil || !strings.Contains(err.Error(), "--version failed") || !strings.Contains(err.Error(), "fake passt: no version") {
-			t.Errorf("checkPasstVersion() = %v, want error containing %q and %q", err, "--version failed", "fake passt: no version")
+			t.Errorf("CheckPasstVersion() = %v, want error containing %q and %q", err, "--version failed", "fake passt: no version")
 		}
 	})
 
 	t.Run("long output", func(t *testing.T) {
 		long := strings.Repeat("x", 16*maxPasstVersionBytes)
-		err := checkPasstVersion(useFakePasst(t, rolePasstVersion, childVersionEnv+"="+long))
+		err := CheckPasstVersion(useFakePasst(t, rolePasstVersion, childVersionEnv+"="+long))
 		if err == nil || !strings.Contains(err.Error(), "cannot read the release date") || !strings.Contains(err.Error(), wantMin) {
-			t.Fatalf("checkPasstVersion() = %v, want error containing %q and %q", err, "cannot read the release date", wantMin)
+			t.Fatalf("CheckPasstVersion() = %v, want error containing %q and %q", err, "cannot read the release date", wantMin)
 		}
 		if n := len(err.Error()); n < maxPasstVersionBytes || n > 2*maxPasstVersionBytes {
-			t.Errorf("len(checkPasstVersion() error) = %d, want in [%d, %d]", n, maxPasstVersionBytes, 2*maxPasstVersionBytes)
+			t.Errorf("len(CheckPasstVersion() error) = %d, want in [%d, %d]", n, maxPasstVersionBytes, 2*maxPasstVersionBytes)
 		}
 	})
 
@@ -528,42 +528,42 @@ func TestCheckPasstVersion(t *testing.T) {
 		passtVersionTimeout = 250 * time.Millisecond
 		t.Cleanup(func() { passtVersionTimeout = old })
 
-		err := checkPasstVersion(useFakePasst(t, rolePasstVersion, childVersionEnv+"="+fakePasstVersionHang))
+		err := CheckPasstVersion(useFakePasst(t, rolePasstVersion, childVersionEnv+"="+fakePasstVersionHang))
 		if err == nil || !strings.Contains(err.Error(), "timed out") {
-			t.Errorf("checkPasstVersion() = %v, want error containing %q", err, "timed out")
+			t.Errorf("CheckPasstVersion() = %v, want error containing %q", err, "timed out")
 		}
 	})
 
 	t.Run("unknown version includes stderr", func(t *testing.T) {
-		err := checkPasstVersion(useFakePasst(t, rolePasstVersion, childVersionEnv+"=unknown"))
+		err := CheckPasstVersion(useFakePasst(t, rolePasstVersion, childVersionEnv+"=unknown"))
 		if err == nil || !strings.Contains(err.Error(), "cannot read the release date") || !strings.Contains(err.Error(), "passt unknown") || !strings.Contains(err.Error(), "fake passt: warning") {
-			t.Errorf("checkPasstVersion() = %v, want error containing release-date error, stdout, and stderr", err)
+			t.Errorf("CheckPasstVersion() = %v, want error containing release-date error, stdout, and stderr", err)
 		}
 	})
 
 	t.Run("pty fallback for buffered stdout", func(t *testing.T) {
 		requirePTMX(t)
 		exe := useFakePasst(t, rolePasstVersion, childVersionPTYOnlyEnv+"=1", childVersionEnv+"=0.0~git20250503.587980c-2+deb13u1")
-		if err := checkPasstVersion(exe); err != nil {
-			t.Errorf("checkPasstVersion() = %v, want nil", err)
+		if err := CheckPasstVersion(exe); err != nil {
+			t.Errorf("CheckPasstVersion() = %v, want nil", err)
 		}
 	})
 
 	t.Run("pty fallback rejects old release", func(t *testing.T) {
 		requirePTMX(t)
 		exe := useFakePasst(t, rolePasstVersion, childVersionPTYOnlyEnv+"=1", childVersionEnv+"=2024_06_24.1ee2eca")
-		err := checkPasstVersion(exe)
+		err := CheckPasstVersion(exe)
 		if err == nil || !strings.Contains(err.Error(), "upgrade passt") || !strings.Contains(err.Error(), wantMin) {
-			t.Errorf("checkPasstVersion() = %v, want error containing %q and %q", err, "upgrade passt", wantMin)
+			t.Errorf("CheckPasstVersion() = %v, want error containing %q and %q", err, "upgrade passt", wantMin)
 		}
 	})
 
 	t.Run("pty fallback rejects empty output", func(t *testing.T) {
 		requirePTMX(t)
 		exe := useFakePasst(t, rolePasstVersion, childVersionPTYOnlyEnv+"=1", childVersionEnv+"="+fakePasstVersionEmpty)
-		err := checkPasstVersion(exe)
+		err := CheckPasstVersion(exe)
 		if err == nil || !strings.Contains(err.Error(), "cannot read the release date") || !strings.Contains(err.Error(), wantMin) || !strings.Contains(err.Error(), "--version: \"\"") || strings.Contains(err.Error(), "fake passt: warning") {
-			t.Errorf("checkPasstVersion() = %v, want error from empty PTY output containing %q and %q without socket stderr", err, "cannot read the release date", wantMin)
+			t.Errorf("CheckPasstVersion() = %v, want error from empty PTY output containing %q and %q without socket stderr", err, "cannot read the release date", wantMin)
 		}
 	})
 
@@ -571,12 +571,12 @@ func TestCheckPasstVersion(t *testing.T) {
 		requirePTMX(t)
 		long := strings.Repeat("x", 16*maxPasstVersionBytes)
 		exe := useFakePasst(t, rolePasstVersion, childVersionPTYOnlyEnv+"=1", childVersionEnv+"="+long)
-		err := checkPasstVersion(exe)
+		err := CheckPasstVersion(exe)
 		if err == nil || !strings.Contains(err.Error(), "cannot read the release date") || !strings.Contains(err.Error(), wantMin) {
-			t.Fatalf("checkPasstVersion() = %v, want error containing %q and %q", err, "cannot read the release date", wantMin)
+			t.Fatalf("CheckPasstVersion() = %v, want error containing %q and %q", err, "cannot read the release date", wantMin)
 		}
 		if n := len(err.Error()); n < maxPasstVersionBytes || n > 2*maxPasstVersionBytes {
-			t.Errorf("len(checkPasstVersion() error) = %d, want in [%d, %d]", n, maxPasstVersionBytes, 2*maxPasstVersionBytes)
+			t.Errorf("len(CheckPasstVersion() error) = %d, want in [%d, %d]", n, maxPasstVersionBytes, 2*maxPasstVersionBytes)
 		}
 	})
 
@@ -587,9 +587,9 @@ func TestCheckPasstVersion(t *testing.T) {
 		t.Cleanup(func() { passtVersionTimeout = old })
 
 		exe := useFakePasst(t, rolePasstVersion, childVersionPTYOnlyEnv+"=1", childVersionEnv+"="+fakePasstVersionHang)
-		err := checkPasstVersion(exe)
+		err := CheckPasstVersion(exe)
 		if err == nil || !strings.Contains(err.Error(), "timed out") {
-			t.Errorf("checkPasstVersion() = %v, want error containing %q", err, "timed out")
+			t.Errorf("CheckPasstVersion() = %v, want error containing %q", err, "timed out")
 		}
 	})
 }
