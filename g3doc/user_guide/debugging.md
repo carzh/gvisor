@@ -81,8 +81,8 @@ with names providing the sandbox ID and command, like
 
 > Note: For the runtime flags `--final-metrics-log`, `--boot-times-log`,
 > `--profile-block`, `--profile-cpu`, `--profile-heap`, `--profile-mutex`, and
-> `--trace`, the final component of the resolved file path cannot be a symlink,
-> and any existing destination must be a regular file with a single hard link.
+> `--trace`, the last component of the file path cannot be a symlink, and any
+> existing file at that path must be a regular file.
 
 ## Stack traces
 

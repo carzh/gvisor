@@ -857,29 +857,12 @@ func OpenDebugLogFile(logPattern string, opts log.FileOpts) (*os.File, error) {
 	return log.OpenFile(logPattern, os.O_WRONLY|os.O_CREATE|os.O_APPEND, opts)
 }
 
-func validateTruncatedLogPath(logPath string) error {
-	if len(logPath) == 0 {
-		return &os.PathError{Op: "open", Path: logPath, Err: unix.ENOENT}
-	}
-	if strings.IndexByte(logPath, 0) >= 0 {
-		return &os.PathError{Op: "open", Path: logPath, Err: unix.EINVAL}
-	}
-	if _, base := filepath.Split(logPath); base == "" || base == "." || base == ".." {
-		return &os.PathError{Op: "open", Path: logPath, Err: unix.EISDIR}
-	}
-	return nil
-}
-
-// OpenTruncatedLogFile opens and truncates a log file using logPattern and
-// opts via log.PrepareAndOpenFile and OpenAndTruncateRegularFile.
-// Directory-denoting expanded paths (ending in "/", "/.", or "/..", or equal
-// to "." or ".."), empty expanded paths, and paths containing NUL bytes return
-// an error before creating parent directories. Trailing symbolic links,
-// non-regular files, and files with more than one hard link are rejected
-// before truncation. Returned errors wrap the underlying error with %w. It
-// returns (nil, nil) if logPattern is empty.
+// OpenTruncatedLogFile expands logPattern with opts, creates missing parent
+// directories, and opens a regular file for writing and truncation. It rejects
+// trailing symlinks and non-regular files to avoid overwriting unexpected
+// targets or blocking on special files.
 func OpenTruncatedLogFile(logPattern string, opts log.FileOpts) (*os.File, error) {
-	return log.PrepareAndOpenFile(logPattern, opts, validateTruncatedLogPath, OpenAndTruncateRegularFile)
+	return log.OpenFileWith(logPattern, opts, OpenAndTruncateRegularFile)
 }
 
 // LogFileOpts implements log.FileOpts for runsc log files.
