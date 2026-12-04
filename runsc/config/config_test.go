@@ -153,6 +153,19 @@ func TestFromFlags(t *testing.T) {
 	if err := testFlags.Lookup("netgofer").Value.Set("off"); err != nil {
 		t.Fatal(err)
 	}
+	if err := testFlags.Lookup("passt-binary").Value.Set("/usr/bin/passt"); err != nil {
+		t.Fatal(err)
+	}
+	c, err = NewFromFlags(testFlags)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "/usr/bin/passt"; c.PasstBinary != want || c.UseNetworkProxy() {
+		t.Errorf("PasstBinary=%q UseNetworkProxy()=%v, want %q and false", c.PasstBinary, c.UseNetworkProxy(), want)
+	}
+	if err := testFlags.Lookup("passt-binary").Value.Set(""); err != nil {
+		t.Fatal(err)
+	}
 	if err := testFlags.Lookup("rdmaproxy").Value.Set("true"); err != nil {
 		t.Fatal(err)
 	}

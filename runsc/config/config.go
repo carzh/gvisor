@@ -559,9 +559,19 @@ func (c *Config) UseNetworkProxy() bool {
 	return c.Netgofer.Enabled() || c.NetworkProxyPath != ""
 }
 
-// DefaultPasstBinary is the passt binary that runsc uses when --passt-binary
-// is empty. Distribution packages of passt install it here.
-const DefaultPasstBinary = "/usr/bin/passt"
+const (
+	// DefaultPasstBinary is the passt binary that runsc uses when --passt-binary
+	// is empty. Distribution packages of passt install it here.
+	DefaultPasstBinary = "/usr/bin/passt"
+
+	// MinPasstRelease is the oldest passt release that runsc accepts.
+	//
+	// Starting in this release (passt commit b7ad19347fd7), passt connects each
+	// UDP flow socket to its peer. Older releases use an unconnected socket
+	// bound to the sandbox source port, letting any host send datagrams to the
+	// sandbox.
+	MinPasstRelease = "2024_07_26"
+)
 
 // platformDevicePaths is the parsed value of --platform_device_path.
 type platformDevicePaths struct {

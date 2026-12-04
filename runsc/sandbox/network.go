@@ -94,14 +94,11 @@ func (s *Sandbox) setupNetwork(conn *urpc.Client, pid int, spec *specs.Spec, con
 		}
 	case config.NetworkSandbox:
 		if usePasst {
-			// A rootless runsc cannot join the sandbox network namespace, and
-			// that namespace is empty, so there is nothing to scrape.
-			var err error
-			primaryMTU, err = createPasstInterfacesAndRoutes(conn, conf, disableIPv6, isRestore, udsSandbox)
-			if err != nil {
-				return fmt.Errorf("creating passt network interfaces: %w", err)
+			if conflictsWithPasst(conf) {
+				// Reject conflicting flags passed on start or restore in passt mode.
+				return fmt.Errorf("sandbox %q uses passt networking, which cannot be combined with --netgofer, --network-proxy-path, or XDP: remove those flags", s.ID)
 			}
-			break
+			return s.setupPasstNetwork(conn, pid, spec, conf, disableIPv6, isRestore, udsHost, udsSandbox)
 		}
 		// Build the path to the net namespace of the sandbox process.
 		// This is what we will copy.
@@ -782,38 +779,36 @@ func (s *Sandbox) startProxy(conf *config.Config, spec *specs.Spec, udsHost *os.
 		return fmt.Errorf("donating netgofer profile fds: %w", err)
 	}
 
-	if usePasst {
-		var passtSock *os.File
-		if err := cgroup.RunInCgroup(s.CgroupJSON.Cgroup, func(cloneIntoCgroupFD *os.File) error {
-			var err error
-			passtSock, err = startPasst(passtBinary, cloneIntoCgroupFD)
-			return err
-		}); err != nil {
-			return fmt.Errorf("starting passt: %w", err)
-		}
-		log.Infof("Started passt %q for sandbox %q", passtBinary, s.ID)
-		// netgofer gets a copy of passtSock. donations.Close() closes the runsc
-		// copy, so that passt sees EOF when netgofer exits.
-		donations.DonateAndClose("passt-fd", passtSock)
-	}
-	_ = donations.Transfer(cmd, nextFD)
-	cmd.Args = append(cmd.Args, s.ID)
-
 	cmd.Stdin = nil
 	cmd.Stdout = nil
 	cmd.Stderr = nil
 
-	donation.LogDonations(cmd)
-	log.Debugf("Starting netgofer: %s %v", cmd.Path, cmd.Args)
-
 	if err := cgroup.RunInCgroup(s.CgroupJSON.Cgroup, func(cloneIntoCgroupFD *os.File) error {
+		if usePasst {
+			passtSock, err := startPasst(passtBinary, cloneIntoCgroupFD)
+			if err != nil {
+				return fmt.Errorf("starting passt: %w", err)
+			}
+			log.Infof("Started passt %q for sandbox %q", passtBinary, s.ID)
+			// netgofer gets a copy of passtSock. donations.Close() closes the runsc
+			// copy, so that passt sees EOF when netgofer exits.
+			donations.DonateAndClose("passt-fd", passtSock)
+		}
+		_ = donations.Transfer(cmd, nextFD)
+		cmd.Args = append(cmd.Args, s.ID)
+
+		donation.LogDonations(cmd)
+		log.Debugf("Starting netgofer: %s %v", cmd.Path, cmd.Args)
 		if cloneIntoCgroupFD != nil {
 			cmd.SysProcAttr.UseCgroupFD = true
 			cmd.SysProcAttr.CgroupFD = int(cloneIntoCgroupFD.Fd())
 		}
-		return specutils.StartInNS(cmd, nss)
+		if err := specutils.StartInNS(cmd, nss); err != nil {
+			return fmt.Errorf("failed to start UDS proxy %q: %w", binPath, err)
+		}
+		return nil
 	}); err != nil {
-		return fmt.Errorf("failed to start UDS proxy %q: %w", binPath, err)
+		return err
 	}
 	netgoferPid := cmd.Process.Pid
 	log.Infof("Netgofer proxy started, PID: %d", netgoferPid)

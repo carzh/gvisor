@@ -96,6 +96,9 @@ non-root user and explicitly specify the user namespace mappings within the OCI
 *   passt gives the sandbox no DNS server. The container `/etc/resolv.conf` must
     name a DNS server that the sandbox can reach, not a host loopback address
     such as `127.0.0.53`.
+*   runsc requires passt `2024_07_26` or newer (the Ubuntu 24.04 package is
+    older), because older releases accept UDP datagrams from other hosts on
+    an active sandbox source port.
 *   passt handles network traffic from the sandbox and opens host sockets as
     your user, so keep it up to date.
 

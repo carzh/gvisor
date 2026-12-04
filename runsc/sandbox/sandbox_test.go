@@ -773,6 +773,14 @@ func TestSandboxNetworkNamespace(t *testing.T) {
 			wantOK:   true,
 		},
 		{
+			name:     "passt without spec network namespace creates empty netns",
+			conf:     config.Config{Network: config.NetworkSandbox},
+			spec:     &specs.Spec{},
+			usePasst: true,
+			wantNS:   specs.LinuxNamespace{Type: specs.NetworkNamespace},
+			wantOK:   true,
+		},
+		{
 			name:     "rootful sandbox joins spec network namespace path",
 			conf:     config.Config{Network: config.NetworkSandbox},
 			spec:     specWithPath,

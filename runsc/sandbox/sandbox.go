@@ -1193,6 +1193,19 @@ func (s *Sandbox) createSandboxProcess(conf *config.Config, args *Args) error {
 		return fmt.Errorf("setting CLOEXEC on all FDs: %w", err)
 	}
 
+	passtBinary, err := ResolvePasstBinary(conf)
+	if err != nil {
+		return err
+	}
+	if passtBinary != "" {
+		if err := checkPasstVersion(passtBinary); err != nil {
+			return err
+		}
+	} else if conf.PasstBinary != "" {
+		log.Warningf("Ignoring --passt-binary: passt mode requires rootless mode with --network=sandbox")
+	}
+	s.PasstBinary = passtBinary
+
 	donations := donation.Agency{}
 	defer donations.Close()
 
@@ -1421,15 +1434,6 @@ func (s *Sandbox) createSandboxProcess(conf *config.Config, args *Args) error {
 	if args.NvidiaDriverVersion != "" {
 		cmd.Args = append(cmd.Args, "--nvidia-driver-version="+args.NvidiaDriverVersion)
 	}
-
-	passtBinary, err := ResolvePasstBinary(conf)
-	if err != nil {
-		return err
-	}
-	if passtBinary == "" && conf.PasstBinary != "" {
-		log.Warningf("Ignoring --passt-binary: passt mode requires rootless mode with --network=sandbox")
-	}
-	s.PasstBinary = passtBinary
 
 	// Joins the network namespace if network is enabled. The sandbox talks
 	// directly to the host network, which may have been configured in the

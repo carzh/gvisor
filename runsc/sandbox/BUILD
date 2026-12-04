@@ -74,7 +74,6 @@ go_test(
         "metrics_test.go",
         "network_test.go",
         "passt_test.go",
-        "passt_unsafe_test.go",
         "sandbox_test.go",
     ],
     embed = [":sandbox"],

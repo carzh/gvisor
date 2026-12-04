@@ -20,7 +20,9 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"regexp"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/moby/sys/capability"
@@ -97,6 +99,9 @@ var (
 	// daemonize.
 	passtStartTimeout = 30 * time.Second
 
+	// passtVersionTimeout bounds how long runsc waits for "passt --version".
+	passtVersionTimeout = 5 * time.Second
+
 	// passtTestEnv is empty in production and overridden in unit tests that
 	// execute the test binary as a fake passt process.
 	passtTestEnv []string
@@ -118,6 +123,12 @@ const (
 
 	// maxPasstOutputBytes bounds diagnostic output captured from passt.
 	maxPasstOutputBytes = 64 << 10
+
+	// maxPasstVersionBytes bounds the output captured from "passt --version".
+	maxPasstVersionBytes = 1 << 10
+
+	// passtRequirement starts the error messages for a missing or old passt.
+	passtRequirement = "rootless sandbox networking requires passt (https://passt.top) " + config.MinPasstRelease + " or newer"
 )
 
 // ResolvePasstBinary returns the passt binary for a new sandbox, or "" if the
@@ -141,7 +152,7 @@ func resolvePasstBinary(conf *config.Config, euid int, hasSysAdmin func() bool, 
 	if !conf.Rootless && (euid == 0 || hasSysAdmin()) {
 		return "", nil
 	}
-	if conf.UseNetworkProxy() || conf.XDP.Mode != config.XDPModeOff {
+	if conflictsWithPasst(conf) {
 		return "", fmt.Errorf("rootless sandbox networking requires passt (https://passt.top), which cannot be combined with --netgofer, --network-proxy-path, or XDP: remove those flags, or use --network=none or --network=host")
 	}
 	if conf.PasstBinary != "" {
@@ -153,7 +164,88 @@ func resolvePasstBinary(conf *config.Config, euid int, hasSysAdmin func() bool, 
 	if isExecutableFile(defaultBinary) {
 		return defaultBinary, nil
 	}
-	return "", fmt.Errorf("rootless sandbox networking requires passt (https://passt.top): install it at %s, or set --passt-binary, or use --network=none or --network=host", defaultBinary)
+	return "", fmt.Errorf("%s: install it at %s, or set --passt-binary, or use --network=none or --network=host", passtRequirement, defaultBinary)
+}
+
+// parsePasstRelease extracts the version token and YYYY_MM_DD release date
+// from "passt --version" output (for example "2024_07_26.57a21d2",
+// "0.0~git20240726.57a21d2-1", or "2024.07.26").
+func parsePasstRelease(out []byte) (version, date string) {
+	for _, line := range strings.Split(string(out), "\n") {
+		if fields := strings.Fields(line); len(fields) >= 2 && fields[0] == "passt" {
+			version = fields[1]
+			break
+		}
+	}
+	return version, passtReleaseDate(version)
+}
+
+func passtReleaseDate(version string) string {
+	m := regexp.MustCompile(`(?:^|\D)(20\d\d)[._]?(\d\d)[._]?(\d\d)(?:\D|$)`).FindStringSubmatch(version)
+	if m == nil {
+		return ""
+	}
+	date := m[1] + "_" + m[2] + "_" + m[3]
+	if _, err := time.Parse("2006_01_02", date); err != nil {
+		return ""
+	}
+	return date
+}
+
+func checkPasstVersion(passtBinary string) error {
+	if err := SetCloExeOnAllFDs(); err != nil {
+		return fmt.Errorf("setting CLOEXEC on all FDs: %w", err)
+	}
+	// Capture output over a Unix stream socket rather than a pipe: passt's
+	// SELinux policy permits inherited Unix stream sockets (as for --fd), not
+	// pipes.
+	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		return fmt.Errorf("creating passt version socket pair: %w", err)
+	}
+	outW := os.NewFile(uintptr(fds[1]), "passt-version-w")
+
+	ctx, cancel := context.WithTimeout(context.Background(), passtVersionTimeout)
+	defer cancel()
+	cmd := passtCommand(ctx, passtBinary, "--version")
+	cmd.Stdout = outW
+	cmd.Stderr = outW
+	runErr := cmd.Run()
+	_ = outW.Close()
+	out := readNonblocking(fds[0], maxPasstVersionBytes)
+	if runErr != nil {
+		if ctx.Err() != nil {
+			return fmt.Errorf("%s: %q --version timed out after %v: %w, output: %q", passtRequirement, passtBinary, passtVersionTimeout, runErr, out)
+		}
+		return fmt.Errorf("%s: %q --version failed: %w, output: %q", passtRequirement, passtBinary, runErr, out)
+	}
+
+	version, date := parsePasstRelease(out)
+	if date == "" {
+		return fmt.Errorf("%s: cannot read the release date from the output of %q --version: %q: build passt from a release with \"make VERSION=<release name>\", install a passt package, or use --network=none or --network=host", passtRequirement, passtBinary, out)
+	}
+	if date < config.MinPasstRelease {
+		return fmt.Errorf("%s: %q --version reports %q: upgrade passt, or use --network=none or --network=host", passtRequirement, passtBinary, version)
+	}
+	return nil
+}
+
+func passtCommand(ctx context.Context, passtBinary string, args ...string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, passtBinary, args...)
+	// Set argv[0] to "passt" so the binary always runs in passt mode even if
+	// passtBinary is a link whose basename contains "pasta". passt locates its
+	// .avx2 build via /proc/self/exe, not argv[0].
+	cmd.Args[0] = "passt"
+	cmd.Dir = "/"
+	cmd.Env = append([]string{}, passtTestEnv...)
+	cmd.SysProcAttr = &unix.SysProcAttr{
+		Setsid: true,
+	}
+	return cmd
+}
+
+func conflictsWithPasst(conf *config.Config) bool {
+	return conf.UseNetworkProxy() || conf.XDP.Mode != config.XDPModeOff
 }
 
 // isExecutableFile reports whether path is a regular file that the caller can
@@ -190,7 +282,7 @@ func sandboxNetworkNamespace(conf *config.Config, spec *specs.Spec, usePasst boo
 
 // passtLinksAndRoutes returns the sandbox network configuration for passt
 // mode: a loopback link and an eth0 proxy link backed by udsFile.
-func passtLinksAndRoutes(conf *config.Config, disableIPv6 bool, udsFile *os.File) sentryapi.CreateLinksAndRoutesArgs {
+func passtLinksAndRoutes(conf *config.Config, disableIPv6, isRestore bool, udsFile *os.File) sentryapi.CreateLinksAndRoutesArgs {
 	lo := sentryapi.DefaultLoopbackLink
 	lo.GVisorGRO = conf.GVisorGRO
 	if disableIPv6 {
@@ -222,8 +314,10 @@ func passtLinksAndRoutes(conf *config.Config, disableIPv6 bool, udsFile *os.File
 		LoopbackLinks:           []sentryapi.LoopbackLink{lo},
 		FDBasedLinks:            []sentryapi.FDBasedLink{eth0},
 		Defaultv4Gateway:        passtDefaultRoute,
+		LogPackets:              conf.LogPackets,
 		PauseExternalNetworking: conf.PauseExternalNetworking,
 		AllowConnectedOnSave:    conf.AllowConnectedOnSave,
+		IsRestore:               isRestore,
 		FilePayload:             urpc.FilePayload{Files: []*os.File{udsFile}},
 	}
 }
@@ -236,19 +330,19 @@ func pcapOpenFlags(path string) int {
 	return flags
 }
 
-// createPasstInterfacesAndRoutes creates the passt mode network links in the
-// sandbox. It returns the MTU of the eth0 link.
-func createPasstInterfacesAndRoutes(conn *urpc.Client, conf *config.Config, disableIPv6 bool, isRestore bool, udsFile *os.File) (int, error) {
-	if udsFile == nil {
-		return 0, fmt.Errorf("passt mode enabled but the sandbox UDS is nil")
-	}
-	args := passtLinksAndRoutes(conf, disableIPv6, udsFile)
-	args.LogPackets = conf.LogPackets
+// setupPasstNetwork starts passt and netgofer, then sends the passt network
+// arguments to the sentry.
+//
+// Start the proxy before calling the sentry: SetNetworkArgs retains a dup of
+// every socket it receives without closing earlier ones, so a failed proxy
+// start before retry would leak sockets in the sentry.
+func (s *Sandbox) setupPasstNetwork(conn *urpc.Client, pid int, spec *specs.Spec, conf *config.Config, disableIPv6 bool, isRestore bool, udsHost, udsSandbox *os.File) error {
+	args := passtLinksAndRoutes(conf, disableIPv6, isRestore, udsSandbox)
 	if conf.PCAP != "" {
 		args.PCAP = true
 		pcap, err := os.OpenFile(conf.PCAP, pcapOpenFlags(conf.PCAP), 0600)
 		if err != nil {
-			return 0, fmt.Errorf("opening PCAP file %q: %w", conf.PCAP, err)
+			return fmt.Errorf("opening PCAP file %q: %w", conf.PCAP, err)
 		}
 		defer pcap.Close()
 		args.FilePayload.Files = append(args.FilePayload.Files, pcap)
@@ -256,12 +350,16 @@ func createPasstInterfacesAndRoutes(conn *urpc.Client, conf *config.Config, disa
 	if conf.ReproduceNAT || conf.ReproduceNftables {
 		log.Warningf("Ignoring --reproduce-nat and --reproduce-nftables in passt mode")
 	}
-	args.IsRestore = isRestore
+
+	if err := s.startProxy(conf, spec, udsHost, pid, passtMTU); err != nil {
+		return fmt.Errorf("starting proxy: %w", err)
+	}
 	log.Debugf("Setting up passt network, config: %+v", args)
 	if err := conn.Call(sentryapi.ContMgrSetNetworkArgs, &args, nil); err != nil {
-		return 0, fmt.Errorf("creating links and routes: %w", err)
+		s.stopNetgofer()
+		return fmt.Errorf("creating links and routes: %w", err)
 	}
-	return passtMTU, nil
+	return nil
 }
 
 // passtArgs returns the passt command line arguments. fd is the passt end of
@@ -291,19 +389,20 @@ func passtArgs(fd int) []string {
 	}
 }
 
-func readNonblockingPipe(pipeFD int) []byte {
-	defer unix.Close(pipeFD)
-	_ = unix.SetNonblock(pipeFD, true)
+// readNonblocking drains up to maxBytes available on fd and closes fd.
+func readNonblocking(fd int, maxBytes int) []byte {
+	defer unix.Close(fd)
+	_ = unix.SetNonblock(fd, true)
 
 	var out []byte
 	var buf [4096]byte
-	for len(out) < maxPasstOutputBytes {
-		rem := maxPasstOutputBytes - len(out)
+	for len(out) < maxBytes {
+		rem := maxBytes - len(out)
 		chunk := buf[:]
 		if rem < len(chunk) {
 			chunk = chunk[:rem]
 		}
-		n, err := unix.Read(pipeFD, chunk)
+		n, err := unix.Read(fd, chunk)
 		if n > 0 {
 			out = append(out, chunk[:n]...)
 		}
@@ -338,28 +437,20 @@ func startPasst(passtBinary string, cloneIntoCgroupFD *os.File) (*os.File, error
 	defer passtEnd.Close()
 	netgoferEnd := os.NewFile(uintptr(fds[1]), "passt-netgofer")
 
-	var pipeFDs [2]int
-	if err := unix.Pipe2(pipeFDs[:], unix.O_CLOEXEC); err != nil {
+	// Use a Unix stream socket instead of a pipe for passt's SELinux policy.
+	outFDs, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
 		_ = netgoferEnd.Close()
-		return nil, fmt.Errorf("creating passt output pipe: %w", err)
+		return nil, fmt.Errorf("creating passt output socket pair: %w", err)
 	}
-	pipeW := os.NewFile(uintptr(pipeFDs[1]), "passt-output-w")
+	outW := os.NewFile(uintptr(outFDs[1]), "passt-output-w")
 
 	ctx, cancel := context.WithTimeout(context.Background(), passtStartTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, passtBinary, passtArgs(3)...)
-	// Set argv[0] to "passt" so the binary always runs in passt mode even if
-	// passtBinary is a link whose basename contains "pasta". passt locates its
-	// .avx2 build via /proc/self/exe, not argv[0].
-	cmd.Args[0] = "passt"
-	cmd.Dir = "/"
-	cmd.Env = append([]string{}, passtTestEnv...)
+	cmd := passtCommand(ctx, passtBinary, passtArgs(3)...)
 	cmd.ExtraFiles = []*os.File{passtEnd}
-	cmd.Stdout = pipeW
-	cmd.Stderr = pipeW
-	cmd.SysProcAttr = &unix.SysProcAttr{
-		Setsid: true,
-	}
+	cmd.Stdout = outW
+	cmd.Stderr = outW
 	if cloneIntoCgroupFD != nil {
 		cmd.SysProcAttr.UseCgroupFD = true
 		cmd.SysProcAttr.CgroupFD = int(cloneIntoCgroupFD.Fd())
@@ -367,18 +458,18 @@ func startPasst(passtBinary string, cloneIntoCgroupFD *os.File) (*os.File, error
 
 	log.Infof("Starting passt: %s %v", cmd.Path, cmd.Args)
 	if err := cmd.Start(); err != nil {
-		_ = pipeW.Close()
-		_ = unix.Close(pipeFDs[0])
+		_ = outW.Close()
+		_ = unix.Close(outFDs[0])
 		_ = netgoferEnd.Close()
 		return nil, fmt.Errorf("running %q: %w", passtBinary, err)
 	}
-	_ = pipeW.Close()
+	_ = outW.Close()
 
 	// On timeout, the context kills the passt process. Wait does not wait for
-	// the pipe to close: cmd.Stdout is an *os.File, and the daemon may keep it
-	// open.
+	// the output socket to close: cmd.Stdout is an *os.File, and the daemon may
+	// keep it open.
 	waitErr := cmd.Wait()
-	out := readNonblockingPipe(pipeFDs[0])
+	out := readNonblocking(outFDs[0], maxPasstOutputBytes)
 	if waitErr != nil {
 		_ = netgoferEnd.Close()
 		if ctx.Err() != nil {
