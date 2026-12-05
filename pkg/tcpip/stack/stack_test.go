@@ -2837,6 +2837,12 @@ func TestNICMulticastPreservation(t *testing.T) {
 			if got := s.NICInfo()[id].Flags.Multicast; got != multicast {
 				t.Errorf("NICInfo().Flags.Multicast = %t, want %t", got, multicast)
 			}
+			if err := s.SetNICMulticast(id, !multicast); err != nil {
+				t.Fatalf("SetNICMulticast(%d, %t): %s", id, !multicast, err)
+			}
+			if got := s.NICInfo()[id].Flags.Multicast; got != !multicast {
+				t.Errorf("after SetNICMulticast, NICInfo().Flags.Multicast = %t, want %t", got, !multicast)
+			}
 			newID, err := s.SetNICStack(id, peer)
 			if err != nil {
 				t.Fatalf("SetNICStack: %s", err)
@@ -2845,8 +2851,8 @@ func TestNICMulticastPreservation(t *testing.T) {
 			if !ok {
 				t.Fatalf("moved NIC %d missing from destination stack", newID)
 			}
-			if got := info.Flags.Multicast; got != multicast {
-				t.Errorf("moved NIC Flags.Multicast = %t, want %t", got, multicast)
+			if got := info.Flags.Multicast; got != !multicast {
+				t.Errorf("moved NIC Flags.Multicast = %t, want %t", got, !multicast)
 			}
 		})
 	}

@@ -426,15 +426,13 @@ func (s *Stack) setLinkLocked(ctx context.Context, id tcpip.NICID, linkAttrs map
 		}
 	}
 
-	// Apply the administrative up/down change after the attribute changes
-	// above. Skip it, like the attribute changes do, when the interface is
-	// already in the requested state: Linux performs no work and sends no
-	// notification for a no-op flag change.
-	if up := want&linux.IFF_UP != 0; setFlags && up != nicInfo.Flags.Up {
-		if err := src.setUpLocked(ctx, id, up); err != nil {
+	// Apply the interface flag changes after the attribute changes above.
+	if setFlags {
+		flagsChanged, err := src.setLinkFlagsLocked(ctx, id, nicInfo.Flags, want)
+		if err != nil {
 			return err
 		}
-		changed = true
+		changed = changed || flagsChanged
 	}
 
 	// Apply enslavement (IFLA_MASTER) after the up/down change, matching
@@ -462,9 +460,9 @@ func (s *Stack) setLinkLocked(ctx context.Context, id tcpip.NICID, linkAttrs map
 
 // unmodeledLinkFlags are the interface flags that userspace can change on
 // Linux (__dev_change_flags) but that netstack does not model. Of the flags
-// that userspace can change, netstack only models IFF_UP.
+// that userspace can change, netstack only models IFF_UP and IFF_MULTICAST.
 const unmodeledLinkFlags = linux.IFF_DEBUG | linux.IFF_NOTRAILERS | linux.IFF_NOARP |
-	linux.IFF_DYNAMIC | linux.IFF_MULTICAST | linux.IFF_PORTSEL | linux.IFF_AUTOMEDIA |
+	linux.IFF_DYNAMIC | linux.IFF_PORTSEL | linux.IFF_AUTOMEDIA |
 	linux.IFF_PROMISC | linux.IFF_ALLMULTI
 
 // combineLinkFlags returns the complete set of interface flags that a request
@@ -505,13 +503,38 @@ func (s *Stack) SetInterfaceFlags(ctx context.Context, id tcpip.NICID, flags uin
 		ctx.Debugf("Unsupported interface flag change: flags %#x", flags)
 		return err
 	}
-	if up := want&linux.IFF_UP != 0; up != nicInfo.Flags.Up {
-		if err := s.setUpLocked(ctx, id, up); err != nil {
-			return err
-		}
+	changed, err := s.setLinkFlagsLocked(ctx, id, nicInfo.Flags, want)
+	if err != nil {
+		return err
+	}
+	if changed {
 		s.sendChangeEvent(ctx, id)
 	}
 	return nil
+}
+
+// setLinkFlagsLocked applies the modeled flags in want, a result of
+// combineLinkFlags, to interface id, whose current state is cur. It returns
+// whether a flag changed. A flag that is already in the requested state is
+// skipped: Linux performs no work and sends no notification for a no-op flag
+// change. On error, the flag changes made before the error stay applied.
+//
+// precondition: s.linkMu is held.
+func (s *Stack) setLinkFlagsLocked(ctx context.Context, id tcpip.NICID, cur stack.NICStateFlags, want uint32) (bool, *syserr.Error) {
+	changed := false
+	if multicast := want&linux.IFF_MULTICAST != 0; multicast != cur.Multicast {
+		if err := s.Stack.SetNICMulticast(id, multicast); err != nil {
+			return false, syserr.TranslateNetstackError(err)
+		}
+		changed = true
+	}
+	if up := want&linux.IFF_UP != 0; up != cur.Up {
+		if err := s.setUpLocked(ctx, id, up); err != nil {
+			return false, err
+		}
+		changed = true
+	}
+	return changed, nil
 }
 
 // setUpLocked brings interface id administratively up or down, like Linux's
