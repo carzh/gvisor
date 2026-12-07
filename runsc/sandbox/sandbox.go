@@ -47,6 +47,7 @@ import (
 	"gvisor.dev/gvisor/pkg/hostos"
 	"gvisor.dev/gvisor/pkg/log"
 	metricpb "gvisor.dev/gvisor/pkg/metric/metric_go_proto"
+	"gvisor.dev/gvisor/pkg/oomscore"
 	"gvisor.dev/gvisor/pkg/pinring"
 	"gvisor.dev/gvisor/pkg/prometheus"
 	"gvisor.dev/gvisor/pkg/sentry/control/controlapi"
@@ -141,6 +142,10 @@ func (p *Pid) UnmarshalJSON(b []byte) error {
 func (p *Pid) MarshalJSON() ([]byte, error) {
 	return json.Marshal(p.Load())
 }
+
+// OnLargeMessage is the `urpc.Client.OnLargeMessage` of calls to a sandbox.
+// Must be set before the first call to a sandbox.
+var OnLargeMessage func()
 
 // Sandbox wraps a sandbox process.
 //
@@ -260,26 +265,37 @@ type Sandbox struct {
 	// will have it as a child process.
 	child bool `nojson:"true"`
 
-	// netgoferMu protects NetgoferPid, netgoferIsChild, and netgoferStopped.
+	// netgoferMu protects the child and reaper state associated with
+	// NetgoferPid. The PID alone can be read atomically.
 	netgoferMu sync.Mutex `nojson:"true"`
 
 	// netgoferIsChild is set if the netgofer process is a child of the current process.
+	//
+	// +checklocks:netgoferMu
 	netgoferIsChild bool `nojson:"true"`
 
 	// netgoferStopped is closed when a child netgofer process has been reaped by
 	// reapNetgoferBackground.
+	//
+	// +checklocks:netgoferMu
 	netgoferStopped chan struct{} `nojson:"true"`
 
-	// statusMu protects status.
+	// statusMu protects status and statusUnknown.
 	statusMu sync.Mutex `nojson:"true"`
 
-	// status is the exit status of a sandbox process. It's only set if the
-	// child==true and the sandbox was waited on. This field allows for multiple
-	// threads to wait on sandbox and get the exit code, since Linux will return
-	// WaitStatus to one of the waiters only.
+	// status is the exit status of a sandbox process. It's only valid if
+	// child==true, the sandbox was waited on, and statusUnknown is false. This
+	// field allows for multiple threads to wait on sandbox and get the exit
+	// code, since Linux will return WaitStatus to one of the waiters only.
 	//
 	// +checklocks:statusMu
 	status unix.WaitStatus `nojson:"true"`
+
+	// statusUnknown is set if the sandbox process was reaped by something
+	// other than waitForStopped, so status is not valid.
+	//
+	// +checklocks:statusMu
+	statusUnknown bool `nojson:"true"`
 
 	// Checkpointed will be true when the sandbox has been checkpointed.
 	Checkpointed bool `json:"checkpointed"`
@@ -1086,6 +1102,7 @@ func (s *Sandbox) sandboxConnect() (*urpc.Client, error) {
 		return nil, s.connError(err)
 	}
 	conn.CheckFiles = checkNotDirectories
+	conn.OnLargeMessage = OnLargeMessage
 	return conn, nil
 }
 
@@ -1752,7 +1769,7 @@ func (s *Sandbox) createSandboxProcess(conf *config.Config, args *Args) error {
 		}
 		return err
 	}
-	s.OriginalOOMScoreAdj, err = specutils.GetOOMScoreAdj(cmd.Process.Pid)
+	s.OriginalOOMScoreAdj, err = oomscore.Get(cmd.Process.Pid)
 	if err != nil {
 		return err
 	}
@@ -1984,16 +2001,16 @@ func (s *Sandbox) Wait(cid string) (unix.WaitStatus, error) {
 	if err := s.waitForStopped(); err != nil {
 		return unix.WaitStatus(0), err
 	}
-	if !s.child {
+	s.statusMu.Lock()
+	ws, known := s.status, s.child && !s.statusUnknown
+	s.statusMu.Unlock()
+	if !known {
 		if s.NoRootContainer && s.IsRootContainer(cid) {
 			return unix.WaitStatus(0), nil
 		}
 		return unix.WaitStatus(0), fmt.Errorf("sandbox no longer running and its exit status is unavailable")
 	}
-
-	s.statusMu.Lock()
-	defer s.statusMu.Unlock()
-	return s.status, nil
+	return ws, nil
 }
 
 // WaitPID waits for process 'pid' in the container's sandbox and returns its
@@ -3242,8 +3259,21 @@ func (s *Sandbox) waitForStopped() error {
 		}
 		// The sandbox process is a child of the current process,
 		// so we can wait on it to terminate and collect its zombie.
-		if _, err := unix.Wait4(int(pid), &s.status, 0, nil); err != nil {
-			return fmt.Errorf("error waiting the sandbox process: %v", err)
+		for {
+			_, err := unix.Wait4(int(pid), &s.status, 0, nil)
+			if err == nil {
+				break
+			}
+			if errors.Is(err, unix.EINTR) {
+				continue
+			}
+			if !errors.Is(err, unix.ECHILD) {
+				return fmt.Errorf("error waiting the sandbox process: %v", err)
+			}
+			// The sandbox process was reaped by another waiter in the
+			// current process, or by the kernel if SIGCHLD is ignored.
+			s.statusUnknown = true
+			break
 		}
 		s.Pid.Store(0)
 		return nil
@@ -3544,7 +3574,7 @@ func (s *Sandbox) Mount(cid, fstype, src, dest string) error {
 	var files []*os.File
 	switch fstype {
 	case "erofs":
-		if imageFile, err := os.Open(src); err != nil {
+		if imageFile, err := specutils.OpenRegularFile(src); err != nil {
 			return fmt.Errorf("opening %s: %v", src, err)
 		} else {
 			files = append(files, imageFile)

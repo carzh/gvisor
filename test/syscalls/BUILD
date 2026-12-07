@@ -6,6 +6,22 @@ package(
     licenses = ["notice"],
 )
 
+test_suite(
+    name = "save_restore",
+    tags = [
+        "manual",
+        "save_restore",
+    ],
+)
+
+test_suite(
+    name = "save_resume",
+    tags = [
+        "manual",
+        "save_resume",
+    ],
+)
+
 # Please keep syscall tests ordered alphabetically by name.
 
 syscall_test(
@@ -178,6 +194,8 @@ syscall_test(
 )
 
 syscall_test(
+    # A failing case waits for the host to release the "idle" FIFO.
+    size = "large",
     add_host_fifo = True,
     one_sandbox = False,
     # Takes too long to run with S/R.

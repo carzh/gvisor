@@ -210,7 +210,7 @@ type Boot struct {
 
 	// cpuDMALatencyFD is a file descriptor holding /dev/cpu_dma_latency
 	// open to prevent host CPUs from entering deep idle states for the
-	// lifetime of the sandbox. See MaybeCapCPUIdleStates.
+	// lifetime of the sandbox. See sandboxsetup.CPUIdleStateCapEnabled.
 	cpuDMALatencyFD int
 
 	// procMountSyncFD is a file descriptor that has to be closed when the
@@ -360,7 +360,9 @@ func (b *Boot) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomma
 	conf := args[0].(*config.Config)
 
 	timer := starttime.Timer("runsc boot")
+	// LINT.IfChange
 	timer.ReachedAt("Go code running", starttime.GoStartTime())
+	// LINT.ThenChange(../../../container/boot_bench_test.go)
 	timer.Reached("boot subcommand dispatched")
 
 	if err := hostarch.CheckHostPageSize(); err != nil {
@@ -443,17 +445,15 @@ func (b *Boot) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomma
 	}
 	timer.Reached("spec read")
 
-	if specutils.NVProxyEnabled(spec, conf) {
-		if b.cpuDMALatencyFD < 0 {
-			// Best effort; requires root.
-			if gPlatform, err := platformdesc.Lookup(conf.Platform); err == nil && gPlatform.Requirements.FrequentHostThreadWakeups {
-				if fd := sandboxsetup.MaybeCapCPUIdleStates(); fd >= 0 {
-					b.cpuDMALatencyFD = fd
-					argOverride["cpu-dma-latency-fd"] = strconv.Itoa(fd)
-				}
-			}
+	// Best effort; requires root.
+	if b.cpuDMALatencyFD < 0 && sandboxsetup.CPUIdleStateCapEnabled(spec, conf) {
+		if fd := sandboxsetup.CapCPUIdleStates(); fd >= 0 {
+			b.cpuDMALatencyFD = fd
+			argOverride["cpu-dma-latency-fd"] = strconv.Itoa(fd)
 		}
+	}
 
+	if specutils.NVProxyEnabled(spec, conf) {
 		if b.procDriverNvidiaParams == "" {
 			driverCaps, driverCapsErr := specutils.NVProxyDriverCapsAllowed(conf)
 			nvhs, err := nvconf.GetHostSettings(nvconf.HostSettingsOptions{
@@ -766,12 +766,16 @@ func (b *Boot) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomma
 		NoRootContainer:          b.noRootContainer,
 		StartupTimer:             timer,
 	}
+	// LINT.IfChange
 	timer.Reached("creating loader")
+	// LINT.ThenChange(../../../container/boot_bench_test.go)
 	l, err := boot.New(bootArgs)
 	if err != nil {
 		util.Fatalf("creating loader: %v", err)
 	}
+	// LINT.IfChange
 	timer.Reached("loader created")
+	// LINT.ThenChange(../../../container/boot_bench_test.go)
 
 	// Fatalf exits the process and doesn't run defers.
 	// 'l' must be destroyed explicitly after this point!
@@ -824,7 +828,9 @@ func (b *Boot) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomma
 
 	// Wait for the start signal from runsc.
 	l.WaitForStartSignal()
+	// LINT.IfChange
 	timer.Reached("start signal received")
+	// LINT.ThenChange(../../../container/boot_bench_test.go)
 
 	if b.bootTimesFD != -1 {
 		// Write the startup timeline before Run tells `runsc start` that the

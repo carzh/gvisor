@@ -237,9 +237,11 @@ func (fs *filesystem) lookupLocked(ctx context.Context, parent *dentry, name str
 			Root:  childVD,
 			Start: childVD,
 		}
+		// Request STATX_INO on lower layers too because merged directories use
+		// the bottommost directory layer's (dev, ino) to key fs.dirInoCache.
 		// The link count of the topmost lower file decides
 		// child.landlockLinked. Not all layers report it.
-		statMask := mask
+		statMask := mask | linux.STATX_INO
 		if topLookupLayer == lookupLayerNone && !isUpper && fs.opts.UpperRoot.Ok() {
 			statMask |= linux.STATX_NLINK
 		}
@@ -270,6 +272,10 @@ func (fs *filesystem) lookupLocked(ctx context.Context, parent *dentry, name str
 			// non-directory file are ignored. (This file must be a directory
 			// on previous layers, since lower layers aren't searched for
 			// non-directory files.)
+			return false
+		}
+		if stat.Mask&linux.STATX_INO == 0 {
+			lookupErr = linuxerr.EREMOTE
 			return false
 		}
 
@@ -2440,6 +2446,18 @@ func (fs *filesystem) LandlockStackDepth() int {
 // WalkAncestors implements vfs.FilesystemImpl.WalkAncestors.
 func (fs *filesystem) WalkAncestors(d *vfs.Dentry, visit func(*vfs.Dentry) bool) {
 	genericWalkAncestors(fs, d.Impl().(*dentry), visit)
+}
+
+// CachedChild implements vfs.FilesystemImpl.CachedChild.
+func (fs *filesystem) CachedChild(d *vfs.Dentry, name string) *vfs.Dentry {
+	parent := d.Impl().(*dentry)
+	parent.dirMu.Lock()
+	defer parent.dirMu.Unlock()
+	child := parent.children[name]
+	if child == nil || !child.TryIncRef() {
+		return nil
+	}
+	return &child.vfsd
 }
 
 // MountOptions implements vfs.FilesystemImpl.MountOptions.

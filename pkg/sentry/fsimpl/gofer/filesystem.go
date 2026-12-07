@@ -788,7 +788,7 @@ func (fs *filesystem) unlinkAt(ctx context.Context, rp *vfs.ResolvingPath, dir b
 		if child.inode.isSynthetic() {
 			parent.syntheticChildren--
 			child.decRefNoCaching()
-		} else if child.inode.endpoint != nil {
+		} else if child.hasEndpointRef {
 			child.decRefNoCaching()
 		}
 		if dir && child.refs.Load() == 0 {
@@ -1338,14 +1338,16 @@ func (d *dentry) openSpecialFile(ctx context.Context, mnt *vfs.Mount, opts *vfs.
 	if opts.Flags&linux.O_DIRECT != 0 && !d.inode.isRegularFile() {
 		return nil, linuxerr.EINVAL
 	}
-	// We assume that the server silently inserts O_NONBLOCK in the open flags
-	// for all named pipes (because all existing gofers do this).
+	// This function emulates blocking opens of named pipes, so directfs
+	// (directfsInode.openHandle) and the gofer (controlFDLisa.Open) open host
+	// named pipes with O_NONBLOCK.
 	//
-	// NOTE(b/133875563): This makes named pipe opens racy, because the
-	// mechanisms for translating nonblocking to blocking opens can only detect
-	// the instantaneous presence of a peer holding the other end of the pipe
-	// open, not whether the pipe was *previously* opened by a peer that has
-	// since closed its end.
+	// NOTE(b/133875563): This makes write-side named pipe opens racy, because
+	// the mechanism for translating nonblocking to blocking opens can only
+	// detect the instantaneous presence of a reader, not whether the pipe was
+	// *previously* opened by a reader that has since closed its end. Read-side
+	// opens also detect a writer that has closed its end since the reader's
+	// host FD was opened (see nonblockingPipeHasWriter).
 	isBlockingOpenOfNamedPipe := d.inode.fileType() == linux.S_IFIFO && opts.Flags&linux.O_NONBLOCK == 0
 	// Exec opens need a readable handle even without read permission; the
 	// sentry must read the executable to load it.
@@ -1768,7 +1770,7 @@ func (fs *filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 		if replaced.inode.isSynthetic() {
 			newParent.syntheticChildren--
 			replaced.decRefNoCaching()
-		} else if replaced.inode.endpoint != nil {
+		} else if replaced.hasEndpointRef {
 			replaced.decRefNoCaching()
 		}
 		ds = appendDentry(ds, replaced)
@@ -1933,8 +1935,8 @@ func (fs *filesystem) BoundEndpointAt(ctx context.Context, rp *vfs.ResolvingPath
 	if !d.inode.isSocket() {
 		return nil, linuxerr.ECONNREFUSED
 	}
-	if d.inode.endpoint != nil {
-		return d.inode.endpoint, nil
+	if ep := d.inode.boundEndpoint(); ep != nil {
+		return ep, nil
 	}
 	if !d.inode.isSynthetic() {
 		d.IncRef()
@@ -2067,6 +2069,18 @@ func (*filesystem) LandlockStackDepth() int {
 // WalkAncestors implements vfs.FilesystemImpl.WalkAncestors.
 func (fs *filesystem) WalkAncestors(d *vfs.Dentry, visit func(*vfs.Dentry) bool) {
 	genericWalkAncestors(fs, d.Impl().(*dentry), visit)
+}
+
+// CachedChild implements vfs.FilesystemImpl.CachedChild.
+func (fs *filesystem) CachedChild(d *vfs.Dentry, name string) *vfs.Dentry {
+	parent := d.Impl().(*dentry)
+	parent.childrenMu.Lock()
+	defer parent.childrenMu.Unlock()
+	child := parent.children[name]
+	if child == nil || !child.TryIncRef() {
+		return nil
+	}
+	return &child.vfsd
 }
 
 type mopt struct {
