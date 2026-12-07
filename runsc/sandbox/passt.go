@@ -102,6 +102,11 @@ var (
 	// passtVersionTimeout bounds how long runsc waits for "passt --version".
 	passtVersionTimeout = 5 * time.Second
 
+	// passtPTYDrainGrace bounds how long runsc waits to drain buffered stdout
+	// from a private PTY after "passt --version" exits, in case a child left a
+	// descendant holding the replica FD open.
+	passtPTYDrainGrace = 100 * time.Millisecond
+
 	// passtTestEnv is empty in production and overridden in unit tests that
 	// execute the test binary as a fake passt process.
 	passtTestEnv []string
@@ -192,42 +197,180 @@ func passtReleaseDate(version string) string {
 	return date
 }
 
+type passtVersionResult struct {
+	stdout []byte
+	stderr []byte
+	runErr error
+}
+
 func checkPasstVersion(passtBinary string) error {
 	if err := SetCloExeOnAllFDs(); err != nil {
 		return fmt.Errorf("setting CLOEXEC on all FDs: %w", err)
 	}
-	// Capture output over a Unix stream socket rather than a pipe: passt's
-	// SELinux policy permits inherited Unix stream sockets (as for --fd), not
-	// pipes.
-	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
-	if err != nil {
-		return fmt.Errorf("creating passt version socket pair: %w", err)
-	}
-	outW := os.NewFile(uintptr(fds[1]), "passt-version-w")
-
 	ctx, cancel := context.WithTimeout(context.Background(), passtVersionTimeout)
 	defer cancel()
-	cmd := passtCommand(ctx, passtBinary, "--version")
-	cmd.Stdout = outW
-	cmd.Stderr = outW
-	runErr := cmd.Run()
-	_ = outW.Close()
-	out := readNonblocking(fds[0], maxPasstVersionBytes)
-	if runErr != nil {
-		if ctx.Err() != nil {
-			return fmt.Errorf("%s: %q --version timed out after %v: %w, output: %q", passtRequirement, passtBinary, passtVersionTimeout, runErr, out)
+
+	res, err := runPasstVersionSocket(ctx, passtBinary)
+	if err != nil {
+		return err
+	}
+	if res.runErr == nil && len(res.stdout) == 0 {
+		// Some passt releases (such as Debian 13's package) call _exit() after
+		// printing --version without flushing stdout. On a socket stdout is
+		// fully buffered and dropped; a private PTY makes stdout line-buffered.
+		ptyRes, ptyErr := runPasstVersionPTY(ctx, passtBinary)
+		if ptyErr != nil {
+			return fmt.Errorf("%s: %q --version produced no output on stdout (stderr: %q), and retrying with a PTY failed: %w", passtRequirement, passtBinary, res.stderr, ptyErr)
 		}
-		return fmt.Errorf("%s: %q --version failed: %w, output: %q", passtRequirement, passtBinary, runErr, out)
+		res = ptyRes
+	}
+	if res.runErr != nil {
+		combined := combinePasstOutput(res.stdout, res.stderr)
+		if ctx.Err() != nil {
+			return fmt.Errorf("%s: %q --version timed out after %v: %w, output: %q", passtRequirement, passtBinary, passtVersionTimeout, res.runErr, combined)
+		}
+		return fmt.Errorf("%s: %q --version failed: %w, output: %q", passtRequirement, passtBinary, res.runErr, combined)
 	}
 
-	version, date := parsePasstRelease(out)
+	version, date := parsePasstRelease(res.stdout)
 	if date == "" {
-		return fmt.Errorf("%s: cannot read the release date from the output of %q --version: %q: build passt from a release with \"make VERSION=<release name>\", install a passt package, or use --network=none or --network=host", passtRequirement, passtBinary, out)
+		return fmt.Errorf("%s: cannot read the release date from the output of %q --version: %q: build passt from a release with \"make VERSION=<release name>\", install a passt package, or use --network=none or --network=host", passtRequirement, passtBinary, combinePasstOutput(res.stdout, res.stderr))
 	}
 	if date < config.MinPasstRelease {
 		return fmt.Errorf("%s: %q --version reports %q: upgrade passt, or use --network=none or --network=host", passtRequirement, passtBinary, version)
 	}
 	return nil
+}
+
+func combinePasstOutput(stdout, stderr []byte) []byte {
+	if len(stdout) == 0 {
+		return stderr
+	}
+	if len(stderr) == 0 || len(stdout) >= maxPasstVersionBytes {
+		return stdout
+	}
+	rem := maxPasstVersionBytes - len(stdout)
+	if len(stderr) > rem {
+		stderr = stderr[:rem]
+	}
+	out := make([]byte, 0, len(stdout)+len(stderr))
+	out = append(out, stdout...)
+	out = append(out, stderr...)
+	return out
+}
+
+func runPasstVersionSocket(ctx context.Context, passtBinary string) (passtVersionResult, error) {
+	// Capture output over Unix stream sockets rather than pipes: passt's
+	// SELinux policy permits inherited Unix stream sockets (as for --fd), not
+	// pipes.
+	outFDs, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		return passtVersionResult{}, fmt.Errorf("creating passt version stdout socket pair: %w", err)
+	}
+	errFDs, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		_ = unix.Close(outFDs[0])
+		_ = unix.Close(outFDs[1])
+		return passtVersionResult{}, fmt.Errorf("creating passt version stderr socket pair: %w", err)
+	}
+	outW := os.NewFile(uintptr(outFDs[1]), "passt-version-out-w")
+	errW := os.NewFile(uintptr(errFDs[1]), "passt-version-err-w")
+
+	cmd := passtCommand(ctx, passtBinary, "--version")
+	cmd.Stdout = outW
+	cmd.Stderr = errW
+	runErr := cmd.Run()
+	_ = outW.Close()
+	_ = errW.Close()
+	return passtVersionResult{
+		stdout: readNonblocking(outFDs[0], maxPasstVersionBytes),
+		stderr: readNonblocking(errFDs[0], maxPasstVersionBytes),
+		runErr: runErr,
+	}, nil
+}
+
+func openPrivatePTY() (master, replica *os.File, err error) {
+	mfd, err := unix.Open("/dev/ptmx", unix.O_RDWR|unix.O_NOCTTY|unix.O_CLOEXEC|unix.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, nil, fmt.Errorf("opening /dev/ptmx: %w", err)
+	}
+	if err := unix.IoctlSetPointerInt(mfd, unix.TIOCSPTLCK, 0); err != nil {
+		_ = unix.Close(mfd)
+		return nil, nil, fmt.Errorf("unlocking PTY: %w", err)
+	}
+	sfd, _, errno := unix.Syscall(unix.SYS_IOCTL, uintptr(mfd), unix.TIOCGPTPEER, unix.O_WRONLY|unix.O_NOCTTY|unix.O_CLOEXEC)
+	if errno != 0 {
+		_ = unix.Close(mfd)
+		return nil, nil, fmt.Errorf("opening PTY replica: %w", errno)
+	}
+	// Block other local processes (such as tty-group processes on devpts
+	// mode=620 hosts) from opening /dev/pts/N and injecting output.
+	_, _, _ = unix.Syscall(unix.SYS_IOCTL, sfd, unix.TIOCEXCL, 0)
+	_ = unix.Fchmod(int(sfd), 0)
+	if termios, err := unix.IoctlGetTermios(mfd, unix.TCGETS); err == nil {
+		termios.Oflag &^= unix.OPOST
+		_ = unix.IoctlSetTermios(mfd, unix.TCSETS, termios)
+	}
+	return os.NewFile(uintptr(mfd), "passt-version-pty"), os.NewFile(sfd, "passt-version-pty-replica"), nil
+}
+
+func runPasstVersionPTY(ctx context.Context, passtBinary string) (passtVersionResult, error) {
+	master, replica, err := openPrivatePTY()
+	if err != nil {
+		return passtVersionResult{}, err
+	}
+	defer master.Close()
+
+	errFDs, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		_ = replica.Close()
+		return passtVersionResult{}, fmt.Errorf("creating passt version stderr socket pair: %w", err)
+	}
+	errW := os.NewFile(uintptr(errFDs[1]), "passt-version-err-w")
+
+	cmd := passtCommand(ctx, passtBinary, "--version")
+	cmd.Stdout = replica
+	cmd.Stderr = errW
+	if err := cmd.Start(); err != nil {
+		_ = replica.Close()
+		_ = errW.Close()
+		_ = unix.Close(errFDs[0])
+		return passtVersionResult{runErr: err}, nil
+	}
+	_ = replica.Close()
+	_ = errW.Close()
+
+	// Drain the PTY concurrently while the child runs so writes larger than the
+	// 4 KiB PTY buffer cannot block the child.
+	var stdout []byte
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		var buf [4096]byte
+		for {
+			n, readErr := master.Read(buf[:])
+			if n > 0 && len(stdout) < maxPasstVersionBytes {
+				take := min(n, maxPasstVersionBytes-len(stdout))
+				stdout = append(stdout, buf[:take]...)
+			}
+			if readErr != nil {
+				break
+			}
+		}
+	}()
+
+	runErr := cmd.Wait()
+	deadline := time.Now()
+	if ctx.Err() == nil {
+		deadline = deadline.Add(passtPTYDrainGrace)
+	}
+	_ = master.SetReadDeadline(deadline)
+	<-done
+	return passtVersionResult{
+		stdout: stdout,
+		stderr: readNonblocking(errFDs[0], maxPasstVersionBytes),
+		runErr: runErr,
+	}, nil
 }
 
 func passtCommand(ctx context.Context, passtBinary string, args ...string) *exec.Cmd {
@@ -322,14 +465,6 @@ func passtLinksAndRoutes(conf *config.Config, disableIPv6, isRestore bool, udsFi
 	}
 }
 
-func pcapOpenFlags(path string) int {
-	flags := os.O_WRONLY | os.O_CREATE | os.O_TRUNC | unix.O_NOCTTY
-	if !specutils.IsProcFDPath(path) {
-		flags |= unix.O_NOFOLLOW
-	}
-	return flags
-}
-
 // setupPasstNetwork starts passt and netgofer, then sends the passt network
 // arguments to the sentry.
 //
@@ -339,12 +474,12 @@ func pcapOpenFlags(path string) int {
 func (s *Sandbox) setupPasstNetwork(conn *urpc.Client, pid int, spec *specs.Spec, conf *config.Config, disableIPv6 bool, isRestore bool, udsHost, udsSandbox *os.File) error {
 	args := passtLinksAndRoutes(conf, disableIPv6, isRestore, udsSandbox)
 	if conf.PCAP != "" {
-		args.PCAP = true
-		pcap, err := os.OpenFile(conf.PCAP, pcapOpenFlags(conf.PCAP), 0600)
+		pcap, err := specutils.OpenAndTruncateRegularFile(conf.PCAP, 0600)
 		if err != nil {
 			return fmt.Errorf("opening PCAP file %q: %w", conf.PCAP, err)
 		}
 		defer pcap.Close()
+		args.PCAP = true
 		args.FilePayload.Files = append(args.FilePayload.Files, pcap)
 	}
 	if conf.ReproduceNAT || conf.ReproduceNftables {

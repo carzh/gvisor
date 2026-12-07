@@ -58,6 +58,11 @@ const (
 	// --version.
 	childVersionEnv = "SANDBOX_TEST_CHILD_VERSION"
 
+	// childVersionPTYOnlyEnv, when non-empty, makes the fake passt exit 0 with
+	// empty stdout when stdout is not a TTY (simulating passt releases that
+	// call _exit() without flushing buffered stdout).
+	childVersionPTYOnlyEnv = "SANDBOX_TEST_CHILD_VERSION_PTY_ONLY"
+
 	// childCgroupMarkerEnv is the path of a file that must exist when the fake
 	// passt starts (see joinCountingCgroup).
 	childCgroupMarkerEnv = "SANDBOX_TEST_CHILD_CGROUP_MARKER"
@@ -70,10 +75,15 @@ const (
 	rolePasstHang    = "passt-hang"    // Does not exit before the start timeout.
 	rolePasstVersion = "passt-version" // Prints childVersionEnv for --version.
 	roleDaemon       = "daemon"        // The daemon that passt-daemon starts.
+	roleHoldStdout   = "hold-stdout"   // Holds inherited stdout open until killed.
 	roleNetgofer     = "netgofer"
 
 	// fakePasstVersionHang, as childVersionEnv, makes passt-version hang.
 	fakePasstVersionHang = "hang"
+
+	// fakePasstVersionEmpty, as childVersionEnv, makes passt-version exit 0
+	// without writing to stdout.
+	fakePasstVersionEmpty = "empty"
 
 	// fakePasstGreeting is written by the fake passt to its socket.
 	fakePasstGreeting = "hello from fake passt"
@@ -132,6 +142,9 @@ func runChild(role string) {
 		runFakeNetgofer()
 	case roleDaemon:
 		runFakePasstDaemon()
+	case roleHoldStdout:
+		time.Sleep(30 * time.Second)
+		os.Exit(0)
 	}
 
 	// The other roles act as passt. Check how startPasst started the process.
@@ -187,9 +200,15 @@ func checkFakePasstSockets(role string) {
 	if role != rolePasstVersion {
 		expectedFDs = append(expectedFDs, 3)
 	}
+	allowStdoutPTY := role == rolePasstVersion && os.Getenv(childVersionPTYOnlyEnv) != ""
 	allowed := make(map[string]bool, len(expectedFDs))
 	for _, fd := range expectedFDs {
 		allowed[strconv.Itoa(fd)] = true
+		if fd == 1 && allowStdoutPTY {
+			if _, err := unix.IoctlGetTermios(fd, unix.TCGETS); err == nil {
+				continue
+			}
+		}
 		dom, err := unix.GetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_DOMAIN)
 		if err != nil || dom != unix.AF_UNIX {
 			childFatalf("FD %d SO_DOMAIN = %d (err=%v), want AF_UNIX", fd, dom, err)
@@ -215,17 +234,46 @@ func runFakePasstVersion() {
 	if !slices.Equal(os.Args[1:], []string{"--version"}) {
 		childFatalf("args = %q, want [--version]", os.Args[1:])
 	}
+	if os.Getenv(childVersionPTYOnlyEnv) != "" {
+		if _, err := unix.IoctlGetTermios(1, unix.TCGETS); err != nil {
+			// Emit a stderr warning while leaving stdout empty so tests also
+			// verify stderr output does not suppress the PTY retry.
+			fmt.Fprintln(os.Stderr, "fake passt: warning")
+			os.Exit(0)
+		}
+	}
 	switch version := os.Getenv(childVersionEnv); version {
 	case "":
 		fmt.Fprintln(os.Stderr, "fake passt: no version")
 		os.Exit(1)
+	case fakePasstVersionEmpty:
+		os.Exit(0)
 	case fakePasstVersionHang:
 		time.Sleep(30 * time.Second)
 	default:
+		if pidFile := os.Getenv(childPIDFileEnv); pidFile != "" {
+			startFakeStdoutHolder(pidFile)
+		}
 		fmt.Fprintln(os.Stderr, "fake passt: warning")
 		fmt.Printf("passt %s\nCopyright Red Hat\n", version)
 	}
 	os.Exit(0)
+}
+
+func startFakeStdoutHolder(pidFile string) {
+	exe, err := os.Executable()
+	if err != nil {
+		childFatalf("os.Executable: %v", err)
+	}
+	holder := exec.Command(exe)
+	holder.Env = []string{childRoleEnv + "=" + roleHoldStdout}
+	holder.Stdout = os.Stdout
+	if err := holder.Start(); err != nil {
+		childFatalf("starting stdout holder: %v", err)
+	}
+	if err := os.WriteFile(pidFile, []byte(strconv.Itoa(holder.Process.Pid)), 0600); err != nil {
+		childFatalf("writing stdout holder PID: %v", err)
+	}
 }
 
 // startFakePasstDaemon starts the daemon of the fake passt with sock as FD 3.
@@ -446,6 +494,20 @@ func TestParsePasstRelease(t *testing.T) {
 	}
 }
 
+func requirePTMX(t *testing.T) {
+	t.Helper()
+	fd, err := unix.Open("/dev/ptmx", unix.O_RDWR|unix.O_NOCTTY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		switch err {
+		case unix.ENOENT, unix.EACCES, unix.EPERM, unix.ENODEV, unix.ENXIO:
+			t.Skipf("/dev/ptmx unavailable in this test environment: %v", err)
+		default:
+			t.Fatalf("unix.Open(/dev/ptmx) failed: %v", err)
+		}
+	}
+	_ = unix.Close(fd)
+}
+
 func TestCheckPasstVersion(t *testing.T) {
 	wantMin := config.MinPasstRelease + " or newer"
 
@@ -490,6 +552,90 @@ func TestCheckPasstVersion(t *testing.T) {
 		err := checkPasstVersion(useFakePasst(t, rolePasstVersion, childVersionEnv+"="+fakePasstVersionHang))
 		if err == nil || !strings.Contains(err.Error(), "timed out") {
 			t.Errorf("checkPasstVersion() = %v, want error containing %q", err, "timed out")
+		}
+	})
+
+	t.Run("unparseable version includes stderr", func(t *testing.T) {
+		err := checkPasstVersion(useFakePasst(t, rolePasstVersion, childVersionEnv+"=unknown"))
+		if err == nil || !strings.Contains(err.Error(), "cannot read the release date") || !strings.Contains(err.Error(), "passt unknown") || !strings.Contains(err.Error(), "fake passt: warning") {
+			t.Errorf("checkPasstVersion() = %v, want error containing release-date error, stdout, and stderr", err)
+		}
+	})
+
+	t.Run("pty fallback for buffered stdout", func(t *testing.T) {
+		requirePTMX(t)
+		exe := useFakePasst(t, rolePasstVersion, childVersionPTYOnlyEnv+"=1", childVersionEnv+"=0.0~git20250503.587980c-2+deb13u1")
+		if err := checkPasstVersion(exe); err != nil {
+			t.Errorf("checkPasstVersion() = %v, want nil", err)
+		}
+	})
+
+	t.Run("pty fallback rejects old release", func(t *testing.T) {
+		requirePTMX(t)
+		exe := useFakePasst(t, rolePasstVersion, childVersionPTYOnlyEnv+"=1", childVersionEnv+"=2024_06_24.1ee2eca")
+		err := checkPasstVersion(exe)
+		if err == nil || !strings.Contains(err.Error(), "upgrade passt") || !strings.Contains(err.Error(), wantMin) {
+			t.Errorf("checkPasstVersion() = %v, want error containing %q and %q", err, "upgrade passt", wantMin)
+		}
+	})
+
+	t.Run("pty fallback rejects empty output", func(t *testing.T) {
+		requirePTMX(t)
+		exe := useFakePasst(t, rolePasstVersion, childVersionPTYOnlyEnv+"=1", childVersionEnv+"="+fakePasstVersionEmpty)
+		err := checkPasstVersion(exe)
+		if err == nil || !strings.Contains(err.Error(), "cannot read the release date") || !strings.Contains(err.Error(), wantMin) || !strings.Contains(err.Error(), "--version: \"\"") || strings.Contains(err.Error(), "fake passt: warning") {
+			t.Errorf("checkPasstVersion() = %v, want error from empty PTY output containing %q and %q without socket stderr", err, "cannot read the release date", wantMin)
+		}
+	})
+
+	t.Run("pty fallback long output", func(t *testing.T) {
+		requirePTMX(t)
+		long := strings.Repeat("x", 16*maxPasstVersionBytes)
+		exe := useFakePasst(t, rolePasstVersion, childVersionPTYOnlyEnv+"=1", childVersionEnv+"="+long)
+		err := checkPasstVersion(exe)
+		if err == nil || !strings.Contains(err.Error(), "cannot read the release date") || !strings.Contains(err.Error(), wantMin) {
+			t.Fatalf("checkPasstVersion() = %v, want error containing %q and %q", err, "cannot read the release date", wantMin)
+		}
+		if n := len(err.Error()); n < maxPasstVersionBytes || n > 2*maxPasstVersionBytes {
+			t.Errorf("len(checkPasstVersion() error) = %d, want in [%d, %d]", n, maxPasstVersionBytes, 2*maxPasstVersionBytes)
+		}
+	})
+
+	t.Run("pty fallback times out", func(t *testing.T) {
+		requirePTMX(t)
+		old := passtVersionTimeout
+		passtVersionTimeout = 250 * time.Millisecond
+		t.Cleanup(func() { passtVersionTimeout = old })
+
+		exe := useFakePasst(t, rolePasstVersion, childVersionPTYOnlyEnv+"=1", childVersionEnv+"="+fakePasstVersionHang)
+		err := checkPasstVersion(exe)
+		if err == nil || !strings.Contains(err.Error(), "timed out") {
+			t.Errorf("checkPasstVersion() = %v, want error containing %q", err, "timed out")
+		}
+	})
+
+	t.Run("pty fallback returns when descendant holds stdout", func(t *testing.T) {
+		requirePTMX(t)
+		old := passtPTYDrainGrace
+		passtPTYDrainGrace = 20 * time.Millisecond
+		t.Cleanup(func() { passtPTYDrainGrace = old })
+
+		pidFile := filepath.Join(t.TempDir(), "holder.pid")
+		t.Cleanup(func() {
+			if b, err := os.ReadFile(pidFile); err == nil {
+				if pid, err := strconv.Atoi(string(b)); err == nil && pid > 1 {
+					_ = unix.Kill(pid, unix.SIGKILL)
+				}
+			}
+		})
+
+		exe := useFakePasst(t, rolePasstVersion, childVersionPTYOnlyEnv+"=1", childVersionEnv+"=0.0~git20250503.587980c-2+deb13u1", childPIDFileEnv+"="+pidFile)
+		start := time.Now()
+		if err := checkPasstVersion(exe); err != nil {
+			t.Fatalf("checkPasstVersion() = %v, want nil", err)
+		}
+		if elapsed := time.Since(start); elapsed > 5*time.Second {
+			t.Errorf("checkPasstVersion() took %v with descendant holding stdout, want prompt return after grace period", elapsed)
 		}
 	})
 }
@@ -664,15 +810,6 @@ func TestPasstLinksAndRoutes(t *testing.T) {
 	lo := passtLinksAndRoutes(conf, true /* disableIPv6 */, false /* isRestore */, udsFile).LoopbackLinks[0]
 	if len(lo.Addresses) != 1 || lo.Addresses[0].Address.To4() == nil || len(lo.Routes) != 1 || lo.Routes[0].Destination.IP.To4() == nil {
 		t.Errorf("disableIPv6: lo = %+v, want one IPv4 address and one IPv4 route", lo)
-	}
-}
-
-func TestPcapOpenFlags(t *testing.T) {
-	if flags := pcapOpenFlags("/proc/self/fd/3"); flags&unix.O_NOFOLLOW != 0 || flags&unix.O_NOCTTY == 0 {
-		t.Errorf("pcapOpenFlags(/proc/self/fd/3) = %#x, want O_NOCTTY set and O_NOFOLLOW clear", flags)
-	}
-	if flags := pcapOpenFlags("/tmp/net.pcap"); flags&(unix.O_NOFOLLOW|unix.O_NOCTTY) != unix.O_NOFOLLOW|unix.O_NOCTTY {
-		t.Errorf("pcapOpenFlags(/tmp/net.pcap) = %#x, want O_NOFOLLOW and O_NOCTTY set", flags)
 	}
 }
 
@@ -1011,6 +1148,15 @@ func TestSetupNetworkPasst(t *testing.T) {
 		conf.PCAP = symPath
 		if err := s.setupNetwork(cli, unusedPID, nil, conf, false, false); !errors.Is(err, unix.ELOOP) {
 			t.Errorf("setupNetwork(symlink PCAP) = %v, want ELOOP", err)
+		}
+
+		fifoPath := filepath.Join(tmpDir, "fifo.pcap")
+		if err := unix.Mkfifo(fifoPath, 0600); err != nil {
+			t.Fatalf("unix.Mkfifo() failed: %v", err)
+		}
+		conf.PCAP = fifoPath
+		if err := s.setupNetwork(cli, unusedPID, nil, conf, false, false); !errors.Is(err, unix.ENXIO) {
+			t.Errorf("setupNetwork(FIFO PCAP) = %v, want ENXIO", err)
 		}
 	})
 
