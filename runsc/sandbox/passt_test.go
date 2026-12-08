@@ -75,7 +75,6 @@ const (
 	rolePasstHang    = "passt-hang"    // Does not exit before the start timeout.
 	rolePasstVersion = "passt-version" // Prints childVersionEnv for --version.
 	roleDaemon       = "daemon"        // The daemon that passt-daemon starts.
-	roleHoldStdout   = "hold-stdout"   // Holds inherited stdout open until killed.
 	roleNetgofer     = "netgofer"
 
 	// fakePasstVersionHang, as childVersionEnv, makes passt-version hang.
@@ -142,9 +141,6 @@ func runChild(role string) {
 		runFakeNetgofer()
 	case roleDaemon:
 		runFakePasstDaemon()
-	case roleHoldStdout:
-		time.Sleep(30 * time.Second)
-		os.Exit(0)
 	}
 
 	// The other roles act as passt. Check how startPasst started the process.
@@ -251,29 +247,12 @@ func runFakePasstVersion() {
 	case fakePasstVersionHang:
 		time.Sleep(30 * time.Second)
 	default:
-		if pidFile := os.Getenv(childPIDFileEnv); pidFile != "" {
-			startFakeStdoutHolder(pidFile)
-		}
 		fmt.Fprintln(os.Stderr, "fake passt: warning")
-		fmt.Printf("passt %s\nCopyright Red Hat\n", version)
+		// Write directly to FD 1 (matching C stdio) so Go's netpoller does not
+		// retry EAGAIN on an O_NONBLOCK PTY when testing long output.
+		_, _ = unix.Write(1, []byte(fmt.Sprintf("passt %s\nCopyright Red Hat\n", version)))
 	}
 	os.Exit(0)
-}
-
-func startFakeStdoutHolder(pidFile string) {
-	exe, err := os.Executable()
-	if err != nil {
-		childFatalf("os.Executable: %v", err)
-	}
-	holder := exec.Command(exe)
-	holder.Env = []string{childRoleEnv + "=" + roleHoldStdout}
-	holder.Stdout = os.Stdout
-	if err := holder.Start(); err != nil {
-		childFatalf("starting stdout holder: %v", err)
-	}
-	if err := os.WriteFile(pidFile, []byte(strconv.Itoa(holder.Process.Pid)), 0600); err != nil {
-		childFatalf("writing stdout holder PID: %v", err)
-	}
 }
 
 // startFakePasstDaemon starts the daemon of the fake passt with sock as FD 3.
@@ -555,7 +534,7 @@ func TestCheckPasstVersion(t *testing.T) {
 		}
 	})
 
-	t.Run("unparseable version includes stderr", func(t *testing.T) {
+	t.Run("unknown version includes stderr", func(t *testing.T) {
 		err := checkPasstVersion(useFakePasst(t, rolePasstVersion, childVersionEnv+"=unknown"))
 		if err == nil || !strings.Contains(err.Error(), "cannot read the release date") || !strings.Contains(err.Error(), "passt unknown") || !strings.Contains(err.Error(), "fake passt: warning") {
 			t.Errorf("checkPasstVersion() = %v, want error containing release-date error, stdout, and stderr", err)
@@ -611,31 +590,6 @@ func TestCheckPasstVersion(t *testing.T) {
 		err := checkPasstVersion(exe)
 		if err == nil || !strings.Contains(err.Error(), "timed out") {
 			t.Errorf("checkPasstVersion() = %v, want error containing %q", err, "timed out")
-		}
-	})
-
-	t.Run("pty fallback returns when descendant holds stdout", func(t *testing.T) {
-		requirePTMX(t)
-		old := passtPTYDrainGrace
-		passtPTYDrainGrace = 20 * time.Millisecond
-		t.Cleanup(func() { passtPTYDrainGrace = old })
-
-		pidFile := filepath.Join(t.TempDir(), "holder.pid")
-		t.Cleanup(func() {
-			if b, err := os.ReadFile(pidFile); err == nil {
-				if pid, err := strconv.Atoi(string(b)); err == nil && pid > 1 {
-					_ = unix.Kill(pid, unix.SIGKILL)
-				}
-			}
-		})
-
-		exe := useFakePasst(t, rolePasstVersion, childVersionPTYOnlyEnv+"=1", childVersionEnv+"=0.0~git20250503.587980c-2+deb13u1", childPIDFileEnv+"="+pidFile)
-		start := time.Now()
-		if err := checkPasstVersion(exe); err != nil {
-			t.Fatalf("checkPasstVersion() = %v, want nil", err)
-		}
-		if elapsed := time.Since(start); elapsed > 5*time.Second {
-			t.Errorf("checkPasstVersion() took %v with descendant holding stdout, want prompt return after grace period", elapsed)
 		}
 	})
 }

@@ -102,11 +102,6 @@ var (
 	// passtVersionTimeout bounds how long runsc waits for "passt --version".
 	passtVersionTimeout = 5 * time.Second
 
-	// passtPTYDrainGrace bounds how long runsc waits to drain buffered stdout
-	// from a private PTY after "passt --version" exits, in case a child left a
-	// descendant holding the replica FD open.
-	passtPTYDrainGrace = 100 * time.Millisecond
-
 	// passtTestEnv is empty in production and overridden in unit tests that
 	// execute the test binary as a fake passt process.
 	passtTestEnv []string
@@ -289,19 +284,21 @@ func runPasstVersionSocket(ctx context.Context, passtBinary string) (passtVersio
 	}, nil
 }
 
-func openPrivatePTY() (master, replica *os.File, err error) {
+func openPrivatePTY() (int, *os.File, error) {
 	mfd, err := unix.Open("/dev/ptmx", unix.O_RDWR|unix.O_NOCTTY|unix.O_CLOEXEC|unix.O_NONBLOCK, 0)
 	if err != nil {
-		return nil, nil, fmt.Errorf("opening /dev/ptmx: %w", err)
+		return -1, nil, fmt.Errorf("opening /dev/ptmx: %w", err)
 	}
 	if err := unix.IoctlSetPointerInt(mfd, unix.TIOCSPTLCK, 0); err != nil {
 		_ = unix.Close(mfd)
-		return nil, nil, fmt.Errorf("unlocking PTY: %w", err)
+		return -1, nil, fmt.Errorf("unlocking PTY: %w", err)
 	}
-	sfd, _, errno := unix.Syscall(unix.SYS_IOCTL, uintptr(mfd), unix.TIOCGPTPEER, unix.O_WRONLY|unix.O_NOCTTY|unix.O_CLOEXEC)
+	// O_NONBLOCK on the write-only replica prevents a full PTY buffer from
+	// blocking a child writing excess output.
+	sfd, _, errno := unix.Syscall(unix.SYS_IOCTL, uintptr(mfd), unix.TIOCGPTPEER, unix.O_WRONLY|unix.O_NOCTTY|unix.O_CLOEXEC|unix.O_NONBLOCK)
 	if errno != 0 {
 		_ = unix.Close(mfd)
-		return nil, nil, fmt.Errorf("opening PTY replica: %w", errno)
+		return -1, nil, fmt.Errorf("opening PTY replica: %w", errno)
 	}
 	// Block other local processes (such as tty-group processes on devpts
 	// mode=620 hosts) from opening /dev/pts/N and injecting output.
@@ -311,18 +308,17 @@ func openPrivatePTY() (master, replica *os.File, err error) {
 		termios.Oflag &^= unix.OPOST
 		_ = unix.IoctlSetTermios(mfd, unix.TCSETS, termios)
 	}
-	return os.NewFile(uintptr(mfd), "passt-version-pty"), os.NewFile(sfd, "passt-version-pty-replica"), nil
+	return mfd, os.NewFile(sfd, "passt-version-pty-replica"), nil
 }
 
 func runPasstVersionPTY(ctx context.Context, passtBinary string) (passtVersionResult, error) {
-	master, replica, err := openPrivatePTY()
+	masterFD, replica, err := openPrivatePTY()
 	if err != nil {
 		return passtVersionResult{}, err
 	}
-	defer master.Close()
-
 	errFDs, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
 	if err != nil {
+		_ = unix.Close(masterFD)
 		_ = replica.Close()
 		return passtVersionResult{}, fmt.Errorf("creating passt version stderr socket pair: %w", err)
 	}
@@ -331,43 +327,11 @@ func runPasstVersionPTY(ctx context.Context, passtBinary string) (passtVersionRe
 	cmd := passtCommand(ctx, passtBinary, "--version")
 	cmd.Stdout = replica
 	cmd.Stderr = errW
-	if err := cmd.Start(); err != nil {
-		_ = replica.Close()
-		_ = errW.Close()
-		_ = unix.Close(errFDs[0])
-		return passtVersionResult{runErr: err}, nil
-	}
+	runErr := cmd.Run()
 	_ = replica.Close()
 	_ = errW.Close()
-
-	// Drain the PTY concurrently while the child runs so writes larger than the
-	// 4 KiB PTY buffer cannot block the child.
-	var stdout []byte
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		var buf [4096]byte
-		for {
-			n, readErr := master.Read(buf[:])
-			if n > 0 && len(stdout) < maxPasstVersionBytes {
-				take := min(n, maxPasstVersionBytes-len(stdout))
-				stdout = append(stdout, buf[:take]...)
-			}
-			if readErr != nil {
-				break
-			}
-		}
-	}()
-
-	runErr := cmd.Wait()
-	deadline := time.Now()
-	if ctx.Err() == nil {
-		deadline = deadline.Add(passtPTYDrainGrace)
-	}
-	_ = master.SetReadDeadline(deadline)
-	<-done
 	return passtVersionResult{
-		stdout: stdout,
+		stdout: readNonblocking(masterFD, maxPasstVersionBytes),
 		stderr: readNonblocking(errFDs[0], maxPasstVersionBytes),
 		runErr: runErr,
 	}, nil
