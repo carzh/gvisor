@@ -84,7 +84,7 @@ non-root user and explicitly specify the user namespace mappings within the OCI
     `--passt-binary`); see [Sandbox networking with passt](#passt). Without
     `passt`, use `--network=host` or `--network=none`.
 
-### Sandbox networking with passt {#passt}
+## Sandbox networking with passt {#passt}
 
 *   The sandbox gets outbound IPv4 access only: no inbound ports and no IPv6.
     `config.json` must not set a network namespace path.
