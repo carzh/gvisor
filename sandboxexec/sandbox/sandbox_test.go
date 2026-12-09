@@ -19,6 +19,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 
 	"gvisor.dev/gvisor/pkg/test/testutil"
@@ -409,6 +410,29 @@ func TestSandboxWorkingDir(t *testing.T) {
 	// Because of relative dir sanitization, it should be /tmp/custom
 	if !strings.Contains(string(data), `cwd": "/tmp/custom"`) {
 		t.Errorf("config.json does not contain custom working directory. got: %s", string(data))
+	}
+}
+
+// TestSandboxConfigFileMode checks that only the owner can read the bundle's
+// config.json, which holds the sandbox's environment.
+func TestSandboxConfigFileMode(t *testing.T) {
+	ctx := context.Background()
+	// Under a restrictive umask, any file would get mode 0600.
+	defer syscall.Umask(syscall.Umask(0))
+
+	sb, err := sandbox.New(ctx, sandbox.WithEnv("SECRET=value"))
+	if err != nil {
+		t.Fatalf("failed to start sandbox: %v", err)
+	}
+	defer sb.Close(ctx)
+
+	configPath := filepath.Join(sb.Bundle(), "config.json")
+	fi, err := os.Stat(configPath)
+	if err != nil {
+		t.Fatalf("failed to stat config.json: %v", err)
+	}
+	if got, want := fi.Mode().Perm(), os.FileMode(0600); got != want {
+		t.Errorf("%s has mode %v, want %v", configPath, got, want)
 	}
 }
 
