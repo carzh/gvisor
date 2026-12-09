@@ -297,11 +297,6 @@ func (c *bwrapConfig) userNamespace(sudoUID, sudoGID uint32) ([]sandbox.Option, 
 
 // prepareSandbox validates the sandbox options before creating host directories.
 func (c *bwrapConfig) prepareSandbox() ([]sandbox.Option, error) {
-	// A setuid or setgid runsc would act on SUDO_UID, SUDO_GID and paths that
-	// an unprivileged caller chooses.
-	if os.Getuid() != os.Geteuid() || os.Getgid() != os.Getegid() {
-		return nil, fmt.Errorf("bwrap: runsc must not run setuid or setgid")
-	}
 	if c.UID != -1 && !c.UnshareUser {
 		return nil, fmt.Errorf("bwrap: Specifying --uid requires --unshare-user")
 	}

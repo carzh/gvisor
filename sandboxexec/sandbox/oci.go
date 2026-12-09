@@ -21,7 +21,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"syscall"
 
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 )
@@ -364,22 +363,24 @@ func newBundle(cfg bundleConfig) (string, error) {
 	}
 
 	// Write the spec to config.json. It can hold secrets, such as environment
-	// variables, so only the owner may read it.
+	// variables, so only the owner may read it. O_EXCL creates a new file, so
+	// no descriptor opened earlier can read it. O_EXCL also does not follow a
+	// symlink.
 	configPath := filepath.Join(bundleDir, "config.json")
-	configFile, err := os.OpenFile(configPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC|syscall.O_NOFOLLOW, 0600)
+	configFile, err := os.OpenFile(configPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
 		return "", fmt.Errorf("failed to create config.json: %w", err)
 	}
-	defer configFile.Close()
-	// An existing file keeps its mode, so set it.
-	if err := configFile.Chmod(0600); err != nil {
-		return "", fmt.Errorf("failed to set the mode of config.json: %w", err)
-	}
-
 	encoder := json.NewEncoder(configFile)
 	encoder.SetIndent("", "  ")
-	if err := encoder.Encode(spec); err != nil {
-		return "", fmt.Errorf("failed to encode config.json: %w", err)
+	err = encoder.Encode(spec)
+	if closeErr := configFile.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		// Remove the file, so that a retry with the same ID can create it.
+		os.Remove(configPath)
+		return "", fmt.Errorf("failed to write config.json: %w", err)
 	}
 
 	return bundleDir, nil

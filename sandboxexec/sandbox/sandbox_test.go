@@ -438,6 +438,40 @@ func TestSandboxConfigFileMode(t *testing.T) {
 	}
 }
 
+// TestSandboxExistingConfigFile checks that New does not reuse a config.json
+// left in the bundle directory, because a reader of the old file could then
+// read the new one.
+func TestSandboxExistingConfigFile(t *testing.T) {
+	ctx := context.Background()
+	runtimeDir := t.TempDir()
+	const id = "existing-config"
+	configPath := filepath.Join(runtimeDir, id, "config.json")
+	if err := os.MkdirAll(filepath.Dir(configPath), 0755); err != nil {
+		t.Fatalf("failed to create bundle directory: %v", err)
+	}
+	const old = "old config"
+	if err := os.WriteFile(configPath, []byte(old), 0644); err != nil {
+		t.Fatalf("failed to write config.json: %v", err)
+	}
+
+	sb, err := sandbox.New(ctx,
+		sandbox.WithRuntimeDir(runtimeDir),
+		sandbox.WithID(id),
+		sandbox.WithEnv("SECRET=value"),
+	)
+	if err == nil {
+		sb.Close(ctx)
+		t.Fatalf("sandbox.New succeeded with an existing config.json; want error")
+	}
+	got, err := os.ReadFile(configPath)
+	if err != nil {
+		t.Fatalf("failed to read config.json: %v", err)
+	}
+	if string(got) != old {
+		t.Errorf("config.json = %q after rejected New, want %q", got, old)
+	}
+}
+
 // TestSandboxBadIDMappings checks that New rejects invalid ID mappings before
 // it creates any directory.
 func TestSandboxBadIDMappings(t *testing.T) {
