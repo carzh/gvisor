@@ -82,6 +82,7 @@ type Options struct {
 	skipDefaultNamespaces bool
 	uidMappings           []specs.LinuxIDMapping
 	gidMappings           []specs.LinuxIDMapping
+	hostRootIDMapping     bool
 
 	// Default-layout opt-outs.
 	skipLinuxSystemMounts bool
@@ -262,11 +263,36 @@ func WithNamespaces(namespaces ...specs.LinuxNamespace) Option {
 	}
 }
 
-// WithIDMappings replaces the sandbox's default UID and GID mappings. It is
-// only meaningful alongside a user namespace.
+// WithIDMappings replaces the sandbox's default UID and GID mappings. It
+// requires a new user namespace.
+//
+// When the sandbox is created as root, the mappings must map container UID 0
+// and GID 0. WithHostRootIDMapping can add the missing mappings.
 func WithIDMappings(uidMappings, gidMappings []specs.LinuxIDMapping) Option {
 	return func(o *Options) {
 		o.uidMappings, o.gidMappings = uidMappings, gidMappings
+	}
+}
+
+// WithHostRootIDMapping maps container UID 0 and GID 0 to host UID 0 and
+// GID 0 when the sandbox is created as root with a new user namespace and the
+// mappings do not map them already. Without this option, creating such a
+// sandbox fails. Host ID 0 is ID 0 in the user namespace of the caller.
+//
+// The option requires a new user namespace, which a sandbox created as root
+// gets only from WithNamespaces. It has no other effect when the sandbox is
+// not created as root.
+//
+// Mapping host ID 0 gives the sandbox's host processes the privileges of host
+// root over files owned by host root in every mount. In read-only mounts,
+// this includes reading files that only host root can read. A command in the
+// sandbox can use these privileges when it runs as container UID 0, for
+// example with WithExecUser(0, 0), or when it has CAP_DAC_OVERRIDE or
+// CAP_SETUID. To keep host root out of the sandbox, map container UID 0 and
+// GID 0 to unprivileged host IDs with WithIDMappings, and use WithRootfs.
+func WithHostRootIDMapping() Option {
+	return func(o *Options) {
+		o.hostRootIDMapping = true
 	}
 }
 
@@ -367,6 +393,12 @@ func newOptions(opts ...Option) (*Options, error) {
 	if options.err != nil {
 		return nil, options.err
 	}
+	// Check the ID mappings here, so that invalid mappings fail before any
+	// file exists.
+	cfg := options.toBundleConfig(nil)
+	if _, _, err := cfg.idMappings(cfg.namespaces()); err != nil {
+		return nil, err
+	}
 	if options.id == "" {
 		options.id = newID()
 	}
@@ -394,6 +426,7 @@ func (o *Options) toBundleConfig(annotations map[string]string) bundleConfig {
 		SkipDefaultNamespaces: o.skipDefaultNamespaces,
 		UIDMappings:           o.uidMappings,
 		GIDMappings:           o.gidMappings,
+		HostRootIDMapping:     o.hostRootIDMapping,
 
 		SkipLinuxSystemMounts: o.skipLinuxSystemMounts,
 		SkipHostBinaryMounts:  o.skipHostBinaryMounts,

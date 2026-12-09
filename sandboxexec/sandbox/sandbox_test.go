@@ -16,12 +16,14 @@ package sandbox_test
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"syscall"
 	"testing"
 
+	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"gvisor.dev/gvisor/pkg/test/testutil"
 	"gvisor.dev/gvisor/sandboxexec/sandbox"
 )
@@ -433,6 +435,34 @@ func TestSandboxConfigFileMode(t *testing.T) {
 	}
 	if got, want := fi.Mode().Perm(), os.FileMode(0600); got != want {
 		t.Errorf("%s has mode %v, want %v", configPath, got, want)
+	}
+}
+
+// TestSandboxBadIDMappings checks that New rejects invalid ID mappings before
+// it creates any directory.
+func TestSandboxBadIDMappings(t *testing.T) {
+	ctx := context.Background()
+	stateDir := filepath.Join(t.TempDir(), "state")
+	runtimeDir := filepath.Join(t.TempDir(), "runtime")
+
+	bad := []specs.LinuxIDMapping{{ContainerID: 0, HostID: uint32(os.Geteuid()), Size: 0}}
+	sb, err := sandbox.New(ctx,
+		sandbox.WithStateDir(stateDir),
+		sandbox.WithRuntimeDir(runtimeDir),
+		sandbox.WithNamespaces(specs.LinuxNamespace{Type: specs.UserNamespace}),
+		sandbox.WithIDMappings(bad, bad),
+	)
+	if err == nil {
+		sb.Close(ctx)
+		t.Fatalf("sandbox.New succeeded with a mapping of size 0; want error")
+	}
+	if !strings.Contains(err.Error(), "invalid UID mapping") {
+		t.Errorf("sandbox.New error = %v; want error containing %q", err, "invalid UID mapping")
+	}
+	for _, dir := range []string{stateDir, runtimeDir} {
+		if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("%s after rejected mappings: got %v, want %v", dir, err, os.ErrNotExist)
+		}
 	}
 }
 

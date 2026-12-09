@@ -22,6 +22,7 @@ import (
 	"debug/elf"
 	"encoding/base32"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"hash/fnv"
 	"io"
@@ -35,6 +36,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -599,6 +601,50 @@ var (
 	ownedMu sync.Mutex
 	owned   = make(map[int]struct{})
 )
+
+// RunTestsAsRoot runs the named tests of the current test binary as root in a
+// new user namespace, and fails unless each of them passes. It skips when the
+// caller is already root, because the tests then run directly, and when the
+// host does not allow unprivileged user namespaces.
+func RunTestsAsRoot(t *testing.T, tests ...string) {
+	t.Helper()
+	if os.Getuid() == 0 {
+		t.Skip("already root: the tests run directly")
+	}
+	cmd := exec.Command("/proc/self/exe", "-test.run=^("+strings.Join(tests, "|")+")$", "-test.v")
+	for _, env := range os.Environ() {
+		// Don't let the subprocess write the parent's test output files, or
+		// apply test sharding or test filters.
+		name, _, _ := strings.Cut(env, "=")
+		switch name {
+		case "TEST_PREMATURE_EXIT_FILE", "XML_OUTPUT_FILE", "GUNIT_OUTPUT", "TEST_TOTAL_SHARDS", "TEST_SHARD_INDEX", "TEST_SHARD_STATUS_FILE", "TESTBRIDGE_TEST_ONLY":
+			continue
+		}
+		cmd.Env = append(cmd.Env, env)
+	}
+	cmd.SysProcAttr = &unix.SysProcAttr{
+		Cloneflags:  unix.CLONE_NEWUSER,
+		UidMappings: []syscall.SysProcIDMap{{ContainerID: 0, HostID: os.Getuid(), Size: 1}},
+		GidMappings: []syscall.SysProcIDMap{{ContainerID: 0, HostID: os.Getgid(), Size: 1}},
+	}
+	var out strings.Builder
+	cmd.Stdout = &out
+	cmd.Stderr = &out
+	if err := cmd.Start(); err != nil {
+		if errors.Is(err, unix.EPERM) || errors.Is(err, unix.EACCES) || errors.Is(err, unix.ENOSPC) {
+			t.Skipf("unprivileged user namespaces are not available: %v", err)
+		}
+		t.Fatalf("failed to start the tests as root: %v", err)
+	}
+	if err := cmd.Wait(); err != nil {
+		t.Fatalf("tests as root failed: %v\n%s", err, out.String())
+	}
+	for _, name := range tests {
+		if !strings.Contains(out.String(), "--- PASS: "+name+" (") {
+			t.Errorf("%s did not pass as root:\n%s", name, out.String())
+		}
+	}
+}
 
 // StartCmd starts cmd so that no Reaper reaps it. The caller must wait for
 // cmd with WaitCmd instead of cmd.Wait.
