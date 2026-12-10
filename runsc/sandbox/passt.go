@@ -180,8 +180,12 @@ func parsePasstRelease(out []byte) (version, date string) {
 	return version, passtReleaseDate(version)
 }
 
+// passtReleaseDateRE matches the YYYY_MM_DD, YYYY.MM.DD, or YYYYMMDD release
+// date in a passt version token.
+var passtReleaseDateRE = regexp.MustCompile(`(?:^|\D)(20\d\d)[._]?(\d\d)[._]?(\d\d)(?:\D|$)`)
+
 func passtReleaseDate(version string) string {
-	m := regexp.MustCompile(`(?:^|\D)(20\d\d)[._]?(\d\d)[._]?(\d\d)(?:\D|$)`).FindStringSubmatch(version)
+	m := passtReleaseDateRE.FindStringSubmatch(version)
 	if m == nil {
 		return ""
 	}
@@ -372,6 +376,11 @@ func isExecutableFile(path string) bool {
 // that namespace.
 func sandboxNetworkNamespace(conf *config.Config, spec *specs.Spec, usePasst bool) (specs.LinuxNamespace, bool, error) {
 	ns, ok := specutils.GetNS(specs.NetworkNamespace, spec)
+	if conf.Network == config.NetworkHost {
+		// Join the spec network namespace if there is one, otherwise stay in
+		// the host network namespace.
+		return ns, ok, nil
+	}
 	if usePasst {
 		if ok && ns.Path != "" {
 			return specs.LinuxNamespace{}, false, fmt.Errorf("passt mode cannot use network namespace %q from the OCI spec: remove it from the spec, or use --network=none or --network=host", ns.Path)
@@ -380,9 +389,6 @@ func sandboxNetworkNamespace(conf *config.Config, spec *specs.Spec, usePasst boo
 	}
 	if ok && conf.Network != config.NetworkNone {
 		return ns, true, nil
-	}
-	if conf.Network == config.NetworkHost {
-		return specs.LinuxNamespace{}, false, nil
 	}
 	return specs.LinuxNamespace{Type: specs.NetworkNamespace}, true, nil
 }
