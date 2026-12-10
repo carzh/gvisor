@@ -670,22 +670,8 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("netgofer flag is incompatible with XDP")
 		}
 	}
-	// Reject conflicting flags even when passt mode does not apply (for
-	// example, rootful sandboxes): passt mode also depends on the user ID and
-	// capabilities of runsc, which Validate does not check.
-	if c.PasstBinary != "" {
-		if !filepath.IsAbs(c.PasstBinary) {
-			return fmt.Errorf("passt-binary must be an absolute path, got %q", c.PasstBinary)
-		}
-		if c.Netgofer.Enabled() {
-			return fmt.Errorf("passt-binary and netgofer flags cannot both be set")
-		}
-		if c.NetworkProxyPath != "" {
-			return fmt.Errorf("passt-binary and network-proxy-path flags cannot both be set")
-		}
-		if c.XDP.Mode != XDPModeOff {
-			return fmt.Errorf("passt-binary flag is incompatible with XDP")
-		}
+	if c.PasstBinary != "" && !filepath.IsAbs(c.PasstBinary) {
+		return fmt.Errorf("passt-binary must be an absolute path, got %q", c.PasstBinary)
 	}
 	if c.TBFBurst > maxQDiscTBFBurst {
 		return fmt.Errorf("qdisc-tbf-burst must be <= %d, got: %d", maxQDiscTBFBurst, c.TBFBurst)

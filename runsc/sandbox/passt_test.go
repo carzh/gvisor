@@ -417,6 +417,7 @@ func TestResolvePasstBinary(t *testing.T) {
 		{name: "--rootless with CAP_SYS_ADMIN", conf: config.Config{Network: config.NetworkSandbox, Rootless: true, PasstBinary: other}, def: missing, euid: 0, sysAdmin: true, want: other},
 		{name: "root", conf: config.Config{Network: config.NetworkSandbox, PasstBinary: other}, def: existing, euid: 0},
 		{name: "non-root user with CAP_SYS_ADMIN", conf: config.Config{Network: config.NetworkSandbox, PasstBinary: other}, def: existing, euid: 1000, sysAdmin: true},
+		{name: "root with netgofer ignores the flag", conf: config.Config{Network: config.NetworkSandbox, PasstBinary: other, Netgofer: config.NetgoferModeProxy}, def: existing, euid: 0},
 		{name: "network host ignores the flag", conf: config.Config{Network: config.NetworkHost, Rootless: true, PasstBinary: missing}, def: existing, euid: 1000},
 		{name: "network none ignores the flag", conf: config.Config{Network: config.NetworkNone, Rootless: true, PasstBinary: nonExec}, def: existing, euid: 1000},
 		{name: "default binary", conf: config.Config{Network: config.NetworkSandbox}, def: existing, euid: 1000, want: existing},
@@ -427,6 +428,7 @@ func TestResolvePasstBinary(t *testing.T) {
 		{name: "default binary not executable", conf: config.Config{Network: config.NetworkSandbox, Rootless: true}, def: nonExec, euid: 0, wantErr: errMissing},
 		{name: "default binary is a directory", conf: config.Config{Network: config.NetworkSandbox, Rootless: true}, def: dirPath, euid: 0, wantErr: errMissing},
 		{name: "netgofer proxy", conf: config.Config{Network: config.NetworkSandbox, Rootless: true, Netgofer: config.NetgoferModeProxy}, def: existing, euid: 0, wantErr: errConflict},
+		{name: "flag with netgofer proxy", conf: config.Config{Network: config.NetworkSandbox, Rootless: true, PasstBinary: other, Netgofer: config.NetgoferModeProxy}, def: existing, euid: 0, wantErr: errConflict},
 		{name: "network-proxy-path", conf: config.Config{Network: config.NetworkSandbox, NetworkProxyPath: "/run/proxy.sock"}, def: existing, euid: 1000, wantErr: errConflict},
 		{name: "xdp", conf: config.Config{Network: config.NetworkSandbox, Rootless: true, XDP: config.XDP{Mode: config.XDPModeNS}}, def: existing, euid: 0, wantErr: errConflict},
 	} {

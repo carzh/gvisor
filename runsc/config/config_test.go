@@ -582,30 +582,6 @@ func TestValidationFail(t *testing.T) {
 			},
 			error: "passt-binary must be an absolute path",
 		},
-		{
-			name: "passt-binary+netgofer",
-			flags: map[string]string{
-				"passt-binary": "/usr/bin/passt",
-				"netgofer":     "proxy",
-			},
-			error: "passt-binary and netgofer flags cannot both be set",
-		},
-		{
-			name: "passt-binary+network-proxy-path",
-			flags: map[string]string{
-				"passt-binary":       "/usr/bin/passt",
-				"network-proxy-path": "/run/netproxy.sock",
-			},
-			error: "passt-binary and network-proxy-path flags cannot both be set",
-		},
-		{
-			name: "passt-binary+xdp",
-			flags: map[string]string{
-				"passt-binary":     "/usr/bin/passt",
-				"EXPERIMENTAL-xdp": "ns",
-			},
-			error: "passt-binary flag is incompatible with XDP",
-		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			testFlags := flag.NewFlagSet("test", flag.ContinueOnError)
