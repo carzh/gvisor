@@ -266,7 +266,7 @@ nogo-tests:
 #
 # FIXME(gvisor.dev/issue/10045): Need to fix broken tests.
 unit-tests: ## Local package unit tests in pkg/..., tools/.., etc.
-	@$(call test,--test_tag_filters=-nogo$(COMMA)-requires-kvm --build_tag_filters=-network_plugins --test_env=CGROUPV2=$(CGROUPV2) -- //:all pkg/... tools/... runsc/... vdso/... sandboxexec/... examples/... test/runner/... test/trace/...)
+	@$(call test,--test_tag_filters=-nogo$(COMMA)-requires-kvm --build_tag_filters=-nogo$(COMMA)-network_plugins --test_env=CGROUPV2=$(CGROUPV2) -- //:all pkg/... tools/... runsc/... vdso/... sandboxexec/... examples/... test/runner/... test/trace/...)
 .PHONY: unit-tests
 
 # See unit-tests: this includes runsc/container.
@@ -301,8 +301,7 @@ HOST_KERNEL ?= $(shell uname -r)
 #   make syscall-tests TARGETS=//test/syscalls:signalfd_test_runsc_systrap_shared OPTIONS=--nocache_test_results
 # To run multiple specific syscall tests:
 #   make syscall-tests TARGETS="//test/syscalls:signalfd_test_runsc_systrap_shared //test/syscalls:link_test_runsc_systrap_shared"
-# To run a single syscall test with the lockdep lock-order checker (use
-# BAZEL_OPTIONS, not OPTIONS, so the runtime under test is rebuilt):
+# To run a single syscall test with the lockdep lock-order checker:
 #   make syscall-tests TARGETS=//test/syscalls:signalfd_test_runsc_systrap_shared BAZEL_OPTIONS=--config=lockdep OPTIONS=--nocache_test_results
 # To run a single syscall test with the Go race detector in runsc and the Sentry:
 #   make syscall-tests TARGETS=//test/syscalls:signalfd_test_runsc_systrap_shared BAZEL_OPTIONS=--config=race OPTIONS=--nocache_test_results
@@ -316,8 +315,15 @@ HOST_KERNEL ?= $(shell uname -r)
 # (sudo make syscall-tests strips privileges, so use the sudo rule; ARGS are
 # gtest flags):
 #   make sudo TARGETS=//test/syscalls/linux:chown_test ARGS='--gtest_filter=*Root*'
+# The runner finds the matching runsc and Sentry in its Bazel runfiles.
+# Stage a runtime when the caller selects other binaries or an install path.
+ifneq (,$(strip $(STAGED_BINARIES) $(EXTRA_SIDECAR_TARGETS) $(filter-out //runsc,$(RUNSC_TARGET)) \
+                $(filter-out file,$(origin RUNTIME_BIN) $(origin RUNTIME_DIR))))
 syscall-tests: $(RUNTIME_BIN)
-	@$(call test,$(OPTIONS) --test_env=RUNTIME=$(RUNTIME_BIN) --test_env=GVISOR_SIDECAR_BINARIES_DIR=$(RUNTIME_DIR)/gvisor-bin --test_env=HOST_KERNEL=$(HOST_KERNEL) --cxxopt=-Werror $(PARTITIONS) $(if $(TARGETS),-- $(TARGETS),test/syscalls/... test/rtnetlink/...))
+syscall-tests: syscall_runtime_flags = --test_env=RUNTIME=$(RUNTIME_BIN) --test_env=GVISOR_SIDECAR_BINARIES_DIR=$(RUNTIME_DIR)/gvisor-bin
+endif
+syscall-tests:
+	@$(call test,$(OPTIONS) $(syscall_runtime_flags) --test_env=HOST_KERNEL=$(HOST_KERNEL) --cxxopt=-Werror $(PARTITIONS) $(if $(TARGETS),-- $(TARGETS),test/syscalls/... test/rtnetlink/...))
 .PHONY: syscall-tests
 
 # `make syscall-test-boot-log` prints the newest runsc boot log written by a
@@ -604,8 +610,8 @@ install_containerd = \
 
 containerd-test-%: load-containerd_harness load-basic_alpine load-basic_python load-basic_busybox load-basic_symlink-resolv load-basic_httpd load-basic_ubuntu
 	@$(call test_runtime,$(RUNTIME),--test_output=streamed --test_arg=-test.v --test_arg=--containerd_version=$* $(ARGS) -- //test/root:crictl_test)
-containerd-tests-min: containerd-test-1.7.31
-containerd-tests: containerd-test-1.7.31 containerd-test-2.0.8 containerd-test-2.1.7 containerd-test-2.2.3
+containerd-tests-min: containerd-test-2.0.14
+containerd-tests: containerd-test-2.0.14 containerd-test-2.3.7 containerd-test-2.4.2
 .PHONY: containerd-test-% containerd-tests-min containerd-tests
 
 containerd-performance-test-%:
@@ -752,6 +758,15 @@ benchmark-nodocker: ## Runs non-Docker benchmarks once, without selecting a plat
 run-benchmark: load-benchmarks ## Runs single benchmark and optionally sends data to BigQuery.
 	@$(call run_benchmark,$(RUNTIME))
 .PHONY: run-benchmark
+
+moby-benchmarks: BENCHMARKS_SUITE = ding
+moby-benchmarks: BENCHMARKS_TARGETS = //test/benchmarks/ding:moby_test
+moby-benchmarks: load-moby load-basic_alpine $(if $(filter-out runc,$(RUNTIME)),$(RUNTIME_BIN)) ## Runs Docker-in-gVisor (DING) benchmarks.
+ifneq ($(RUNTIME),runc)
+	@$(call install_runtime,$(RUNTIME),--net-raw --allow-packet-socket-write --TESTONLY-nftables --profile)
+endif
+	@$(call run_benchmark,$(RUNTIME))
+.PHONY: moby-benchmarks
 
 # For benchmarking seccheck, use setup-seccheck and run-benchmark-seccheck.
 # Default seccheck benchmark config.
@@ -1011,9 +1026,12 @@ $(RELEASE_KEY):
 
 $(RELEASE_ARTIFACTS)/%:
 	@mkdir -p $@
-	@$(call copy,//debian:debian,$@)
-	@$(call copy,//debian:gvisor-release-tar-bz2,$@)
-	@$(call copy,//debian:gvisor-release-tar-zstd,$@)
+	@$(call copy,//debian:release-packages,$@)
+
+artifacts-all: ## Builds release packages for x86_64 and aarch64.
+	@mkdir -p $(RELEASE_ARTIFACTS)
+	@$(call copy,//debian:release-archives,$(RELEASE_ARTIFACTS))
+.PHONY: artifacts-all
 
 artifacts-python: ensure-bazel-server ## Builds Python SandboxExec wheels into $(RELEASE_ARTIFACTS)/python.
 	@mkdir -p $(RELEASE_ARTIFACTS)/python
@@ -1032,20 +1050,24 @@ release-tarball: ## Builds optimized release tarballs (gvisor.tar.bz2, gvisor.ta
 	@$(call copy,-c opt //debian:gvisor-release-tar-zstd,$(DESTINATION))
 .PHONY: release-tarball
 
-staged-binaries-check: ## Verifies STAGED_BINARIES contains all files from the //debian:gvisor-release-tar-bz2 fileset.
+staged-binaries-check: ## Checks STAGED_BINARIES against the declared release layout.
 ifeq (,$(STAGED_BINARIES))
 	@echo "STAGED_BINARIES not set; nothing to check."
 else
 	@# T is exported so the nested `cp` inside the copy macro (a child process)
 	@# sees it; the rest of the recipe runs in this shell directly.
-	@export T=$$(mktemp -d --tmpdir staged-check.XXXXXX); \
-	$(call copy,//debian:gvisor-release-tar-bz2,$$T) && \
-	tar -tjf "$$T/gvisor.tar.bz2" | sed 's#^\./##' | grep -v '/$$' | sort >"$$T/release.txt" && \
-	gcloud storage cat "$(STAGED_BINARIES)" | tar -tzf - | sed 's#^\./##' | grep -v '/$$' | sort >"$$T/staged.txt" && \
-	comm -23 "$$T/release.txt" "$$T/staged.txt" >"$$T/missing.txt" && \
-	test ! -s "$$T/missing.txt" \
-	  || { echo "ERROR: STAGED_BINARIES missing members from //debian:gvisor-release-tar-bz2:" >&2; cat "$$T/missing.txt" >&2; rm -rf "$$T"; exit 1; }; \
-	rm -rf "$$T"
+	@set -euo pipefail; \
+	export LC_ALL=C; \
+	T=$$(mktemp -d --tmpdir staged-check.XXXXXX); \
+	export T; \
+	trap 'rm -rf "$$T"' EXIT; \
+	$(call copy,//debian:release-members,$$T); \
+	gcloud storage cat "$(STAGED_BINARIES)" | tar -tzf - | sed 's#^\./##' | grep -v '/$$' | sort >"$$T/staged.txt"; \
+	comm -23 "$$T/release-members.txt" "$$T/staged.txt" >"$$T/missing.txt"; \
+	if test -s "$$T/missing.txt"; then \
+		echo "ERROR: STAGED_BINARIES missing members from the release layout:" >&2; \
+		cat "$$T/missing.txt" >&2; exit 1; \
+	fi
 endif
 .PHONY: staged-binaries-check
 

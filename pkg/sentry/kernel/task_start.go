@@ -171,6 +171,9 @@ func (ts *TaskSet) NewTask(ctx context.Context, cfg *TaskConfig) (*Task, error) 
 		cleanup()
 		return nil, err
 	}
+	// The new task holds a reference on its Landlock domain. The domain
+	// remains alive until here because the caller's credentials refer to it.
+	t.LandlockDomain().IncRef()
 	return t, nil
 }
 
@@ -370,9 +373,14 @@ func (ts *TaskSet) newTask(ctx context.Context, cfg *TaskConfig) (*Task, error) 
 		// If instead we see the post-kill seq no, then we will find the parent
 		// to have been killed() below.
 		cachedKillSeq = cgroup2.KillSeq()
-		if srcT != nil && srcT.killed() {
-			return nil, linuxerr.EINTR
-		}
+	}
+
+	// Reject task creation if the calling task already has SIGKILL pending.
+	// Together with ts.mu serialization against SendContainerSignal and
+	// cgroup.kill's KillSeq check above, this ensures racing forks cannot
+	// escape a container-wide or cgroup-wide SIGKILL.
+	if srcT != nil && srcT.killed() {
+		return nil, linuxerr.EINTR
 	}
 
 	abort, commitCgroupV2, err := cgroup2.CanEnter(ctx, t)

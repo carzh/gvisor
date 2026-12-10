@@ -25,6 +25,7 @@ go_library(
         "//pkg/fd",
         "//pkg/log",
         "//pkg/marshal/primitive",
+        "//pkg/sentry/platform/platformdesc",
         "//pkg/timing",
         "//pkg/unet",
         "//runsc/boot/sentryapi",
@@ -44,13 +45,16 @@ go_test(
     name = "sandboxsetup_test",
     size = "small",
     srcs = [
+        "cpu_dma_latency_amd64_test.go",
         "fs_test.go",
         "gofer_mount_test.go",
     ],
     embed = [":sandboxsetup"],
     deps = [
+        "//pkg/cpuid",
         "//runsc/config",
         "//runsc/specutils",
+        "@com_github_opencontainers_runtime_spec//specs-go:go_default_library",
         "@org_golang_x_sys//unix:go_default_library",
     ],
 )

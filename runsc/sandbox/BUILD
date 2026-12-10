@@ -31,6 +31,7 @@ go_library(
         "//pkg/hostos",
         "//pkg/log",
         "//pkg/metric:metric_go_proto",
+        "//pkg/oomscore",
         "//pkg/pinring",
         "//pkg/prometheus",
         "//pkg/sentry/control/controlapi",
@@ -61,6 +62,7 @@ go_library(
         "@com_github_moby_sys_capability//:go_default_library",
         "@com_github_opencontainers_runtime_spec//specs-go:go_default_library",
         "@com_github_vishvananda_netlink//:go_default_library",
+        "@com_github_vishvananda_netlink//nl:go_default_library",
         "@org_golang_x_sys//unix:go_default_library",
     ],
 )
@@ -78,6 +80,7 @@ go_test(
         "//pkg/control/server",
         "//pkg/prometheus",
         "//pkg/sentry/control/controlapi",
+        "//pkg/urpc",
         "//runsc/boot/sentryapi",
         "//runsc/cgroup",
         "//runsc/config",

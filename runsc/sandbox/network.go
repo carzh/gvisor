@@ -28,7 +28,10 @@ import (
 
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"github.com/vishvananda/netlink"
+	"github.com/vishvananda/netlink/nl"
 	"golang.org/x/sys/unix"
+
+	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/urpc"
@@ -90,7 +93,7 @@ func (s *Sandbox) setupNetwork(conn *urpc.Client, pid int, spec *specs.Spec, con
 		// This is what we will copy.
 		nsPath := filepath.Join("/proc", strconv.Itoa(pid), "ns/net")
 		var err error
-		primaryMTU, err = createInterfacesAndRoutesFromNS(conn, nsPath, conf, disableIPv6, isRestore, udsSandbox)
+		primaryMTU, err = createInterfacesAndRoutesFromNS(conn, nsPath, conf, disableIPv6, specutils.RDMAEnabled(spec, conf), isRestore, udsSandbox)
 		if err != nil {
 			return fmt.Errorf("creating interfaces from net namespace %q: %v", nsPath, err)
 		}
@@ -179,12 +182,12 @@ func setUDSBufSizes(fd int) {
 	const bufSize = 4 << 20 // 4MB.
 	if err := unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_RCVBUFFORCE, bufSize); err != nil {
 		if err := unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_RCVBUF, bufSize); err != nil {
-			log.Warningf("Failed to set UDS receive buffer to %d: %v", bufSize, err)
+			log.Warningf("PERF: Failed to set UDS receive buffer to %d: %v", bufSize, err)
 		}
 	}
 	if err := unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_SNDBUFFORCE, bufSize); err != nil {
 		if err := unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_SNDBUF, bufSize); err != nil {
-			log.Warningf("Failed to set UDS send buffer to %d: %v", bufSize, err)
+			log.Warningf("PERF: Failed to set UDS send buffer to %d: %v", bufSize, err)
 		}
 	}
 }
@@ -297,6 +300,46 @@ func addrBitLength(ip net.IP) int {
 	return 8 * net.IPv6len
 }
 
+// rdmaNetdevs returns the netdevs associated with RDMA ports in the current
+// network namespace so that we can later exclude them from netstack.
+//
+// TODO: Also exclude upper netdevs on top of RDMA devices (e.g. VLAN, macvlan,
+// bond interfaces)
+func rdmaNetdevs() (map[string]bool, error) {
+	devices, err := netlink.RdmaLinkList()
+	if errors.Is(err, unix.EPROTONOSUPPORT) || errors.Is(err, unix.EOPNOTSUPP) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("listing RDMA devices: %w", err)
+	}
+
+	netdevs := make(map[string]bool, len(devices))
+	for _, device := range devices {
+		proto := int(linux.RDMANetlinkTypeFor(linux.RDMA_NLDEV_CMD_PORT_GET))
+		req := nl.NewNetlinkRequest(proto, unix.NLM_F_ACK|unix.NLM_F_DUMP)
+		req.AddData(nl.NewRtAttr(nl.RDMA_NLDEV_ATTR_DEV_INDEX, nl.Uint32Attr(device.Attrs.Index)))
+		msgs, err := req.Execute(unix.NETLINK_RDMA, 0)
+		if err != nil {
+			return nil, fmt.Errorf("listing ports for RDMA device %q: %w", device.Attrs.Name, err)
+		}
+
+		for _, msg := range msgs {
+			attrs, err := nl.ParseRouteAttr(msg)
+			if err != nil {
+				return nil, fmt.Errorf("parsing RDMA port attributes: %w", err)
+			}
+			for _, attr := range attrs {
+				if attr.Attr.Type == nl.RDMA_NLDEV_ATTR_NDEV_NAME {
+					netdevs[strings.TrimRight(string(attr.Value), "\x00")] = true
+				}
+			}
+		}
+	}
+
+	return netdevs, nil
+}
+
 // removeLinkAddresses removes IP addresses from the host NIC for a link.
 func removeLinkAddresses(linkName string, addresses []sentryapi.IPWithPrefix) error {
 	ifaceLink, err := netlink.LinkByName(linkName)
@@ -326,10 +369,18 @@ func removeLinkAddresses(linkName string, addresses []sentryapi.IPWithPrefix) er
 // namespace and scrapes their configuration (addresses, routes, neighbors).
 // It returns the args to create them in the sandbox. This function has no
 // side effects on the interfaces themselves.
-func collectLinksAndRoutes(conf *config.Config, disableIPv6 bool) (sentryapi.CreateLinksAndRoutesArgs, error) {
+func collectLinksAndRoutes(conf *config.Config, disableIPv6, excludeRDMADevices bool) (sentryapi.CreateLinksAndRoutesArgs, error) {
 	ifaces, err := net.Interfaces()
 	if err != nil {
 		return sentryapi.CreateLinksAndRoutesArgs{}, fmt.Errorf("querying interfaces: %w", err)
+	}
+
+	var rdmaLinks map[string]bool
+	if excludeRDMADevices {
+		rdmaLinks, err = rdmaNetdevs()
+		if err != nil {
+			return sentryapi.CreateLinksAndRoutesArgs{}, err
+		}
 	}
 
 	args := sentryapi.CreateLinksAndRoutesArgs{
@@ -339,6 +390,10 @@ func collectLinksAndRoutes(conf *config.Config, disableIPv6 bool) (sentryapi.Cre
 	}
 
 	for _, iface := range ifaces {
+		if rdmaLinks[iface.Name] {
+			log.Infof("Excluding RDMA interface from netstack: %s", iface.Name)
+			continue
+		}
 		if iface.Flags&net.FlagUp == 0 {
 			log.Infof("Skipping down interface: %+v", iface)
 			continue
@@ -474,7 +529,7 @@ func collectLinksAndRoutes(conf *config.Config, disableIPv6 bool) (sentryapi.Cre
 // createInterfacesAndRoutesFromNS scrapes the interface and routes from the
 // net namespace with the given path, creates them in the sandbox, and removes
 // them from the host.
-func createInterfacesAndRoutesFromNS(conn *urpc.Client, nsPath string, conf *config.Config, disableIPv6 bool, isRestore bool, udsFile *os.File) (int, error) {
+func createInterfacesAndRoutesFromNS(conn *urpc.Client, nsPath string, conf *config.Config, disableIPv6, excludeRDMADevices, isRestore bool, udsFile *os.File) (int, error) {
 	switch conf.XDP.Mode {
 	case config.XDPModeOff:
 	case config.XDPModeNS:
@@ -508,7 +563,7 @@ func createInterfacesAndRoutesFromNS(conn *urpc.Client, nsPath string, conf *con
 	}
 
 	// Collect addresses and routes from the interfaces.
-	args, err := collectLinksAndRoutes(conf, disableIPv6)
+	args, err := collectLinksAndRoutes(conf, disableIPv6, excludeRDMADevices)
 	if err != nil {
 		return 0, err
 	}
@@ -819,7 +874,7 @@ func createSocket(iface net.Interface, ifaceLink netlink.Link, enableGSO bool) (
 			}
 			gsoMaxSize = ifaceLink.Attrs().GSOMaxSize
 		} else {
-			log.Infof("GSO not available in host.")
+			log.Infof("PERF: GSO not available in host.")
 		}
 	}
 
@@ -835,7 +890,7 @@ func createSocket(iface net.Interface, ifaceLink netlink.Link, enableGSO bool) (
 		sz, _ := unix.GetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_RCVBUF)
 
 		if sz < bufSize {
-			log.Warningf("Failed to increase rcv buffer to %d on SOCK_RAW on %s. Current buffer %d: %v", bufSize, iface.Name, sz, err)
+			log.Warningf("PERF: Failed to increase rcv buffer to %d on SOCK_RAW on %s. Current buffer %d: %v", bufSize, iface.Name, sz, err)
 		}
 	}
 
@@ -843,7 +898,7 @@ func createSocket(iface net.Interface, ifaceLink netlink.Link, enableGSO bool) (
 		_ = unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_SNDBUF, bufSize)
 		sz, _ := unix.GetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_SNDBUF)
 		if sz < bufSize {
-			log.Warningf("Failed to increase snd buffer to %d on SOCK_RAW on %s. Current buffer %d: %v", bufSize, iface.Name, sz, err)
+			log.Warningf("PERF: Failed to increase snd buffer to %d on SOCK_RAW on %s. Current buffer %d: %v", bufSize, iface.Name, sz, err)
 		}
 	}
 
@@ -997,11 +1052,11 @@ func pcapAndNAT(args *sentryapi.CreateLinksAndRoutesArgs, conf *config.Config) e
 
 	// Pass PCAP log file if present.
 	if conf.PCAP != "" {
-		args.PCAP = true
-		pcap, err := os.OpenFile(conf.PCAP, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0664)
+		pcap, err := specutils.OpenAndTruncateRegularFile(conf.PCAP, 0664)
 		if err != nil {
-			return fmt.Errorf("failed to open PCAP file %s: %v", conf.PCAP, err)
+			return fmt.Errorf("failed to open PCAP file: %w", err)
 		}
+		args.PCAP = true
 		args.FilePayload.Files = append(args.FilePayload.Files, pcap)
 	}
 

@@ -451,6 +451,7 @@ go_test(
     deps = [
         "//pkg/abi",
         "//pkg/abi/linux",
+        "//pkg/abi/sentry",
         "//pkg/bpf",
         "//pkg/context",
         "//pkg/errors/linuxerr",
@@ -459,6 +460,7 @@ go_test(
         "//pkg/sentry/arch",
         "//pkg/sentry/checkpoint",
         "//pkg/sentry/contexttest",
+        "//pkg/sentry/fsimpl/kernfs",
         "//pkg/sentry/kernel/auth",
         "//pkg/sentry/kernel/sched",
         "//pkg/sentry/ktime",

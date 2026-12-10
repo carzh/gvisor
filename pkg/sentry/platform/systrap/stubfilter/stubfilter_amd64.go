@@ -28,27 +28,22 @@ func setSysmsgThreadArchVars(vars precompiledseccomp.Values, stubStart uint64) {
 	vars.SetUint64(stubStartVar, stubStart)
 }
 
-func stubProcessArchRules() []seccomp.RuleSet {
+func stubProcessArchRules(stubSysmsgStart, stubExecMapEnd, stubROMapEnd uint64) []seccomp.RuleSet {
 	return []seccomp.RuleSet{
-		// Rules for trapping vsyscall access.
 		{
 			Rules: seccomp.MakeSyscallRules(map[uintptr]seccomp.SyscallRule{
-				unix.SYS_GETTIMEOFDAY: seccomp.MatchAll{},
-				unix.SYS_TIME:         seccomp.MatchAll{},
-				unix.SYS_GETCPU:       seccomp.MatchAll{}, // SYS_GETCPU was not defined in package syscall on amd64.
-			}),
-			Action:   seccomp.Trap,
-			Vsyscall: true,
-		},
-		{
-			Rules: seccomp.MakeSyscallRules(map[uintptr]seccomp.SyscallRule{
-				unix.SYS_ARCH_PRCTL: seccomp.Or{
-					seccomp.PerArg{seccomp.EqualTo(linux.ARCH_SET_CPUID), seccomp.EqualTo(0)},
+				unix.SYS_ARCH_PRCTL: ipInRange(stubSysmsgStart, stubExecMapEnd, seccomp.Or{
 					seccomp.PerArg{seccomp.EqualTo(linux.ARCH_SET_FS)},
-					seccomp.PerArg{seccomp.EqualTo(linux.ARCH_GET_FS)},
+					seccomp.PerArg{
+						seccomp.EqualTo(linux.ARCH_GET_FS),
+						seccomp.GreaterThanOrEqual(stubROMapEnd),
+					},
 					seccomp.PerArg{seccomp.EqualTo(linux.ARCH_SET_GS)},
-					seccomp.PerArg{seccomp.EqualTo(linux.ARCH_GET_GS)},
-				},
+					seccomp.PerArg{
+						seccomp.EqualTo(linux.ARCH_GET_GS),
+						seccomp.GreaterThanOrEqual(stubROMapEnd),
+					},
+				}),
 			}),
 			Action: seccomp.Allow,
 		},
@@ -58,16 +53,6 @@ func stubProcessArchRules() []seccomp.RuleSet {
 func sysmsgThreadArchRules(vars precompiledseccomp.Values) []seccomp.RuleSet {
 	stubStart := vars.GetUint64(stubStartVar)
 	return []seccomp.RuleSet{
-		{
-			// Rules for trapping vsyscall access.
-			Rules: seccomp.MakeSyscallRules(map[uintptr]seccomp.SyscallRule{
-				unix.SYS_GETTIMEOFDAY: seccomp.MatchAll{},
-				unix.SYS_TIME:         seccomp.MatchAll{},
-				unix.SYS_GETCPU:       seccomp.MatchAll{}, // SYS_GETCPU was not defined in package syscall on amd64.
-			}),
-			Action:   seccomp.Trap,
-			Vsyscall: true,
-		},
 		{
 			Rules: seccomp.MakeSyscallRules(map[uintptr]seccomp.SyscallRule{
 				unix.SYS_ARCH_PRCTL: seccomp.Or{
@@ -82,7 +67,7 @@ func sysmsgThreadArchRules(vars precompiledseccomp.Values) []seccomp.RuleSet {
 					},
 					seccomp.PerArg{
 						seccomp.EqualTo(linux.ARCH_GET_FS),
-						seccomp.AnyValue{},
+						seccomp.GreaterThan(stubStart),
 						seccomp.AnyValue{},
 						seccomp.AnyValue{},
 						seccomp.AnyValue{},
@@ -100,7 +85,7 @@ func sysmsgThreadArchRules(vars precompiledseccomp.Values) []seccomp.RuleSet {
 					},
 					seccomp.PerArg{
 						seccomp.EqualTo(linux.ARCH_GET_GS),
-						seccomp.AnyValue{},
+						seccomp.GreaterThan(stubStart),
 						seccomp.AnyValue{},
 						seccomp.AnyValue{},
 						seccomp.AnyValue{},

@@ -80,8 +80,8 @@ kernel-dependent failure, use the job's Environment and Timeline tabs to
 identify its worker, and record that worker's kernel release (`uname -r`) with
 the test result.
 
-[syscall-jobs]: https://github.com/google/gvisor/blob/783e129aa/.buildkite/pipeline.yaml#L409-L453
-[syscall-filters]: https://github.com/google/gvisor/blob/783e129aa/.bazelrc#L48-L51
+[syscall-jobs]: https://github.com/gvisor/gvisor/blob/783e129aa/.buildkite/pipeline.yaml#L409-L453
+[syscall-filters]: https://github.com/gvisor/gvisor/blob/783e129aa/.bazelrc#L48-L51
 [mainline-kernels]: https://kernel.ubuntu.com/mainline/
 [master-runs]: https://buildkite.com/gvisor/pipeline?branch=master
 
@@ -128,9 +128,14 @@ enable saving/restoring at certain points. Hence, there are calls to
 `MaybeSave`, and certain tests that should not trigger saves are named with
 `NoSave`.
 
-However, the current open-source test runner does not yet support triggering
-save/restore, so these functions and annotations have no effect on the tests. We
-plan on extending the test runner to trigger save/restore. Until then, these
-functions and annotations should be ignored.
+On a Linux host that supports the systrap tests, select either checkpoint suite
+by name or run both in one invocation:
+
+```sh
+bazel test --keep_going //test/syscalls:save_restore //test/syscalls:save_resume
+```
+
+The ordinary syscall CI configurations exclude checkpoint tests with
+`-allsave`. Use the suite labels without those configurations.
 
 [googletest]: https://github.com/abseil/googletest

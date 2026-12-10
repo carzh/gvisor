@@ -14,6 +14,7 @@
 
 #include <arpa/inet.h>
 #include <fcntl.h>
+#include <ifaddrs.h>
 #include <linux/capability.h>
 #include <linux/netlink.h>
 #include <net/if.h>
@@ -34,6 +35,7 @@
 #include "test/syscalls/linux/ip_socket_test_util.h"
 #include "test/syscalls/linux/socket_netlink_route_util.h"
 #include "test/syscalls/linux/socket_netlink_util.h"
+#include "test/util/cleanup.h"
 #include "test/util/file_descriptor.h"
 #include "test/util/linux_capability_util.h"
 #include "test/util/logging.h"
@@ -140,20 +142,25 @@ TEST(NetworkNamespaceTest, LoopbackAddressesAddedOnUp) {
     addr6.sin6_family = AF_INET6;
     addr6.sin6_addr = in6addr_loopback;
 
-    // Before the loopback interface is brought up it has no addresses, so
-    // binding to a loopback address fails.
+    Link lo = ASSERT_NO_ERRNO_AND_VALUE(LoopbackLink());
     {
-      FileDescriptor s4 =
-          ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET, SOCK_STREAM, 0));
-      EXPECT_THAT(bind(s4.get(), AsSockAddr(&addr4), sizeof(addr4)),
-                  SyscallFailsWithErrno(EADDRNOTAVAIL));
+      // Linux can bind an unassigned IPv4 address before loopback first comes
+      // up. Check the addresses assigned to the interface directly.
+      struct ifaddrs* addrs;
+      ASSERT_THAT(getifaddrs(&addrs), SyscallSucceeds());
+      for (const auto* addr = addrs; addr; addr = addr->ifa_next) {
+        if (addr->ifa_addr && lo.name == addr->ifa_name) {
+          EXPECT_NE(addr->ifa_addr->sa_family, AF_INET);
+        }
+      }
+      freeifaddrs(addrs);
+
       FileDescriptor s6 =
           ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET6, SOCK_STREAM, 0));
       EXPECT_THAT(bind(s6.get(), AsSockAddr(&addr6), sizeof(addr6)),
                   SyscallFailsWithErrno(EADDRNOTAVAIL));
     }
 
-    Link lo = ASSERT_NO_ERRNO_AND_VALUE(LoopbackLink());
     ASSERT_NO_ERRNO(LinkChangeFlags(lo.index, IFF_UP, IFF_UP));
 
     // Bringing it up assigns the default loopback addresses, just like Linux,
@@ -420,6 +427,58 @@ TEST(NetworkNamespaceTest, BindMount) {
   ASSERT_THAT(setns(nsfd.get(), CLONE_NEWNET), SyscallSucceedsWithValue(0));
 
   ASSERT_NE(ASSERT_NO_ERRNO_AND_VALUE(GetLoopbackIndex()), 0);
+}
+
+// Bind mount of an nsfs file with MS_REC and MS_SHARED, which pins the
+// namespace.
+TEST(NetworkNamespaceTest, RecursiveBindMount) {
+  // TODO(b/267210840): Fix this test for hostinet.
+  SKIP_IF(IsRunningWithHostinet());
+
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+
+  struct stat init_st;
+  ASSERT_THAT(stat("/proc/thread-self/ns/net", &init_st), SyscallSucceeds());
+
+  auto file = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateFile());
+  struct stat ns_st = {};
+  bool mounted = false;
+  auto cleanup_mount = Cleanup([&] {
+    if (mounted) {
+      EXPECT_THAT(umount2(file.path().c_str(), MNT_DETACH),
+                  SyscallSucceedsWithValue(0));
+    }
+  });
+
+  ScopedThread mount_thread([&] {
+    ASSERT_THAT(unshare(CLONE_NEWNET), SyscallSucceedsWithValue(0));
+    ASSERT_THAT(stat("/proc/thread-self/ns/net", &ns_st), SyscallSucceeds());
+    EXPECT_NE(ns_st.st_ino, init_st.st_ino);
+    ASSERT_THAT(mount("/proc/thread-self/ns/net", file.path().c_str(), nullptr,
+                      MS_BIND | MS_REC | MS_SHARED, nullptr),
+                SyscallSucceedsWithValue(0));
+    mounted = true;
+  });
+  mount_thread.Join();
+  ASSERT_TRUE(mounted);
+
+  struct stat bind_st;
+  ASSERT_THAT(stat(file.path().c_str(), &bind_st), SyscallSucceeds());
+  EXPECT_EQ(bind_st.st_dev, ns_st.st_dev);
+  EXPECT_EQ(bind_st.st_ino, ns_st.st_ino);
+
+  const FileDescriptor nsfd = ASSERT_NO_ERRNO_AND_VALUE(
+      Open(file.path().c_str(), O_RDONLY | O_CLOEXEC));
+  cleanup_mount.Release()();
+
+  ScopedThread([&] {
+    ASSERT_THAT(setns(nsfd.get(), CLONE_NEWNET), SyscallSucceedsWithValue(0));
+
+    struct stat st;
+    ASSERT_THAT(stat("/proc/thread-self/ns/net", &st), SyscallSucceeds());
+    EXPECT_EQ(st.st_ino, ns_st.st_ino);
+  });
 }
 
 TEST(NetworkNamespaceTest, CloneNewNetWithCloneNewUserDoesNotNeedCapSysAdmin) {

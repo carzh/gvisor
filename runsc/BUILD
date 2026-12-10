@@ -1,10 +1,18 @@
-load("@rules_shell//shell:sh_test.bzl", "sh_test")
-load("//tools:defs.bzl", "go_binary", "go_cov")
+load("//tools:defs.bzl", "go_binary", "go_cov", "go_test")
 load("//tools:deps.bzl", "deps_test")
 
 package(
     default_applicable_licenses = ["//:license"],
     licenses = ["notice"],
+)
+
+filegroup(
+    name = "go_export_sources",
+    srcs = glob(
+        ["*.go"],
+        exclude = ["*_test.go"],
+    ),
+    visibility = ["//:__pkg__"],
 )
 
 go_binary(
@@ -19,7 +27,6 @@ go_binary(
     visibility = ["//:__subpackages__"],
     x_defs = {"gvisor.dev/gvisor/runsc/version.version": "{STABLE_VERSION}"},
     deps = [
-        "//runsc/cgoextras",
         "//runsc/cli/maincli",
         "//runsc/coretagprime",
         "//runsc/version",
@@ -40,7 +47,6 @@ go_binary(
     x_defs = {"gvisor.dev/gvisor/runsc/version.version": "{STABLE_VERSION}"},
     deps = [
         "//pkg/sentry/socket/plugin/cgo",
-        "//runsc/cgoextras",
         "//runsc/cli/maincli",
         "//runsc/coretagprime",
         "//runsc/sandbox",
@@ -72,7 +78,6 @@ go_binary(
     ],
     x_defs = {"gvisor.dev/gvisor/runsc/version.version": "{STABLE_VERSION}"},
     deps = [
-        "//runsc/cgoextras",
         "//runsc/cli/maincli",
         "//runsc/coretagprime",
         "//runsc/version",
@@ -151,12 +156,12 @@ deps_test(
     ],
 )
 
-sh_test(
+go_test(
     name = "version_test",
     size = "small",
-    srcs = ["version_test.sh"],
-    args = ["$(location :runsc)"],
+    srcs = ["version_test.go"],
     data = [":runsc"],
+    deps = ["//pkg/test/testutil"],
 )
 
 go_cov(
@@ -167,7 +172,7 @@ go_cov(
         "//:go.sum",
         "//:gopath",
         "//tools:build_cover.sh",
-        "//tools:go-allow-internal.patch",
+        "//tools:go_cover_toolchain",
     ],
     outs = ["runsc_cov"],
     cmd =
@@ -177,8 +182,9 @@ go_cov(
         "\"$(location //:go.mod)\" " +
         "\"$(location //:go.sum)\" " +
         "\"$(location main.go)\" " +
-        "\"$(location //tools:go-allow-internal.patch)\" " +
+        "\"$(location //tools:go_cover_toolchain)\" " +
         "\"false\" ",
+    tags = ["manual"],
     visibility = ["//debian:__pkg__"],
 )
 
@@ -190,7 +196,7 @@ go_cov(
         "//:go.sum",
         "//:gopath",
         "//tools:build_cover.sh",
-        "//tools:go-allow-internal.patch",
+        "//tools:go_cover_toolchain",
     ],
     outs = ["runsc_race_cov"],
     cmd =
@@ -200,7 +206,8 @@ go_cov(
         "\"$(location //:go.mod)\" " +
         "\"$(location //:go.sum)\" " +
         "\"$(location main.go)\" " +
-        "\"$(location //tools:go-allow-internal.patch)\" " +
+        "\"$(location //tools:go_cover_toolchain)\" " +
         "\"true\" ",
+    tags = ["manual"],
     visibility = ["//debian:__pkg__"],
 )

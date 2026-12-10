@@ -72,6 +72,7 @@ var (
 	addHostFIFO      = flag.Bool("add-host-fifo", false, "expose a tree of FIFO to test communication with the host")
 	addHostRandom    = flag.Bool("add-host-random", false, "bind the host /dev/random at its usual path")
 	addHostTTY       = flag.Bool("add-host-tty", false, "expose the host's TTY at /dev/tty")
+	addHostVFIO      = flag.Bool("add-host-vfio", false, "expose the VFIO group named by TEST_VFIO_GROUP")
 	ioUring          = flag.Bool("iouring", false, "Enables IO_URING API for asynchronous I/O")
 	leakCheck        = flag.Bool("leak-check", false, "check for reference leaks")
 	waitForPid       = flag.Duration("delay-for-debugger", 0, "Print out the sandbox PID and wait for the specified duration to start the test. This is useful for attaching a debugger to the runsc-sandbox process.")
@@ -427,6 +428,7 @@ func runRunsc(tc *gtest.TestCase, spec *specs.Spec) error {
 		"-allow-packet-socket-write=true",
 		fmt.Sprintf("-panic-signal=%d", unix.SIGTERM),
 		fmt.Sprintf("-iouring=%t", *ioUring),
+		"-landlock=enabled",
 		"-watchdog-action=panic",
 		"-platform", *platform,
 		"-file-access", *fileAccess,
@@ -441,7 +443,24 @@ func runRunsc(tc *gtest.TestCase, spec *specs.Spec) error {
 		args = append(args, "-net-raw")
 	}
 	if *overlay {
-		args = append(args, "-overlay2=all:dir=/tmp")
+		// Writable backing files on the gofer's root mount can prevent its
+		// read-only remount. Keep them on the test scratch mount.
+		dir := testutil.TmpDir()
+		if strings.ContainsAny(dir, ":,") {
+			// The overlay2 flag reserves ':' and ','. Give scratch a path
+			// that the flag can represent without changing the backing mount.
+			aliasDir, err := os.MkdirTemp("/tmp", "overlay-")
+			if err != nil {
+				return err
+			}
+			defer os.RemoveAll(aliasDir)
+			alias := filepath.Join(aliasDir, "scratch")
+			if err := os.Symlink(dir, alias); err != nil {
+				return err
+			}
+			dir = alias
+		}
+		args = append(args, "-overlay2=all:dir="+dir)
 	} else {
 		args = append(args, "-overlay2=none")
 	}
@@ -858,6 +877,7 @@ func isWarning(line string) bool {
 
 	// Caused by properties of the host that runsc doesn't necessarily control.
 	case strings.Contains(line, "Host limit is lower than recommended"):
+	case strings.Contains(line, "Cannot seal the code and the read-only data of the Sentry"):
 
 	// TODO(gvisor.dev/issue/13542): Disabling arm64 PAC fails and generates a warning on kernels
 	// before 5.13.
@@ -962,7 +982,7 @@ func setupHostFifoTree(spec *specs.Spec) (cleanup func(), err error) {
 
 	// Individual attach points for each pipe to test mounts that attach
 	// directly to the pipe.
-	for _, name := range []string{"in", "out"} {
+	for _, name := range []string{"in", "out", "idle"} {
 		spec.Mounts = append(spec.Mounts, specs.Mount{
 			Destination: filepath.Join("/tmp/pipes-attach", name),
 			Source:      filepath.Join(fifoDir, name),
@@ -1119,6 +1139,34 @@ func runTestCaseRunsc(testBin string, tc *gtest.TestCase, args []string, t *test
 			Source:      "/dev/random",
 			Type:        "bind",
 		})
+	}
+
+	if *addHostVFIO {
+		group := os.Getenv("TEST_VFIO_GROUP")
+		if !regexp.MustCompile(`^/dev/vfio/[0-9]+$`).MatchString(group) {
+			t.Fatalf("TEST_VFIO_GROUP must name a numeric /dev/vfio group, got %q", group)
+		}
+		if spec.Linux == nil {
+			spec.Linux = new(specs.Linux)
+		}
+		for _, path := range []string{"/dev/vfio/vfio", group} {
+			var stat unix.Stat_t
+			if err := unix.Stat(path, &stat); err != nil {
+				t.Fatalf("stat %s: %v", path, err)
+			}
+			if stat.Mode&unix.S_IFMT != unix.S_IFCHR {
+				t.Fatalf("%s is not a character device", path)
+			}
+			spec.Linux.Devices = append(spec.Linux.Devices, specs.LinuxDevice{
+				Path:  path,
+				Type:  "c",
+				Major: int64(unix.Major(stat.Rdev)),
+				Minor: int64(unix.Minor(stat.Rdev)),
+			})
+		}
+		// A VFIO device need not be a TPU. This test uses the open device
+		// descriptors directly and does not need TPU-specific PCI sysfs.
+		spec.Mounts = append(spec.Mounts, specs.Mount{Destination: "/sys", Type: "tmpfs"})
 	}
 
 	// Add cgroup mount to enable cgroups for all tests.

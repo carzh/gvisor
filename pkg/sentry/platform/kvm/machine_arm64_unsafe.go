@@ -20,7 +20,6 @@ package kvm
 import (
 	"fmt"
 	"reflect"
-	"syscall"
 	"unsafe"
 
 	"golang.org/x/sys/unix"
@@ -30,6 +29,7 @@ import (
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/ring0"
 	"gvisor.dev/gvisor/pkg/ring0/pagetables"
+	"gvisor.dev/gvisor/pkg/sentry/arch"
 	"gvisor.dev/gvisor/pkg/sentry/platform"
 	ktime "gvisor.dev/gvisor/pkg/sentry/time"
 )
@@ -70,7 +70,7 @@ func (m *machine) initArchState() error {
 	// mechanism).
 	// If we create vCPU dynamically on ARM64, the timer for vCPU would mess
 	// up for a short time.
-	// For more detail, please refer to https://github.com/google/gvisor/issues/5739
+	// For more detail, please refer to https://github.com/gvisor/gvisor/issues/5739
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for i := 0; i < m.maxVCPUs; i++ {
@@ -320,6 +320,10 @@ func (c *vCPU) setSystemTime() error {
 
 //go:nosplit
 func (c *vCPU) loadSegments(tid uint64) {
+	// Disable host pointer authentication on this thread before any
+	// bluepill entry. See disableHostPAC() for the rationale.
+	disableHostPAC()
+
 	// TODO(gvisor.dev/issue/1238):  TLS is not supported.
 	// Get TLS from tpidr_el0.
 	c.tid.Store(tid)
@@ -333,8 +337,12 @@ func (c *vCPU) loadSegments(tid uint64) {
 const addressPACKeys = unix.PR_PAC_APIAKEY | unix.PR_PAC_APIBKEY |
 	unix.PR_PAC_APDAKEY | unix.PR_PAC_APDBKEY
 
-// disableHostPAC disables host pointer authentication across all threads in
-// the process. This is necessary on ARM64 because the sentry's Go runtime runs
+// hostAddressAuth is whether the host supports address authentication
+// (HWCAP_PACA). It is set once by updateGlobalOnce, before any vCPU is bound.
+var hostAddressAuth bool
+
+// disableHostPAC disables host pointer authentication for the calling thread.
+// This is necessary on ARM64 because the sentry's Go runtime runs
 // inside the KVM guest at Guest EL1, where PAC instructions
 // (paciasp/autiasp) behave differently than at Host EL0. When the
 // sentry's Go runtime calls a VDSO function such as __kernel_getrandom,
@@ -353,29 +361,31 @@ const addressPACKeys = unix.PR_PAC_APIAKEY | unix.PR_PAC_APIBKEY |
 // turns paciasp/autiasp into NOPs at Host EL0, which removes the
 // mismatch without requiring any guest-side coordination.
 //
-// This is called once at startup from updateGlobalOnce via
-// syscall.AllThreadsSyscall6, which disables PAC on all existing OS threads
-// while holding the runtime's thread creation lock. Any OS threads cloned
-// afterwards inherit the disabled PAC state (thread.sctlr_user) from their
-// parent thread.
+// This is called from loadSegments, which runs every time a vCPU is
+// bound to a (potentially new) host thread, so every thread that ever
+// hosts a vCPU has PAC disabled before it can enter the guest. Each
+// thread disables its own keys: a thread whose keys change while it is
+// between a paciasp and its autiasp returns through an address that its
+// keys no longer match, and crashes. Other threads, such as sysmon, call
+// the vDSO's clock_gettime (signed with pac-ret) at any time. The prctl is
+// per-thread; calling it again on a thread that already has PAC disabled
+// is harmless and idempotent at the kernel level.
 //
-// EINVAL is ignored because it is returned on kernels older than 5.13 (which
-// lack PR_PAC_SET_ENABLED_KEYS) and on hardware without address
-// authentication, both of which imply the crash cannot occur.
+// The prctl is called only if the host supports address authentication
+// (HWCAP_PACA). Its error is ignored: it is EINVAL only on kernels older
+// than 5.13, which lack PR_PAC_SET_ENABLED_KEYS.
 //
-// ENOTSUP is ignored because syscall.AllThreadsSyscall6 is unsupported when
-// built with cgo; in cgo builds, host PAC is disabled before any threads are
-// created by the C constructor in runsc/cgoextras.
-func disableHostPAC() error {
-	if _, _, errno := syscall.AllThreadsSyscall6(
+//go:nosplit
+func disableHostPAC() {
+	if !hostAddressAuth {
+		return
+	}
+	hostsyscall.RawSyscallErrno6(
 		unix.SYS_PRCTL,
 		unix.PR_PAC_SET_ENABLED_KEYS,
 		addressPACKeys, // keys to modify
 		0,              // 0 = disable, 1 = enable
-		0, 0, 0); errno != 0 && errno != unix.EINVAL && errno != unix.ENOTSUP {
-		return fmt.Errorf("disabling host PAC: %w", errno)
-	}
-	return nil
+		0, 0, 0)
 }
 
 //go:nosplit
@@ -399,15 +409,32 @@ func (c *vCPU) getOneRegister(reg *kvmOneReg) unix.Errno {
 		uintptr(unsafe.Pointer(reg)))
 }
 
-// SwitchToUser unpacks architectural-details.
-func (c *vCPU) SwitchToUser(switchOpts ring0.SwitchOpts, info *linux.SignalInfo) (hostarch.AccessType, error) {
-	// Check for canonical addresses.
-	if regs := switchOpts.Registers; !ring0.IsCanonical(regs.Pc) {
-		return nonCanonical(regs.Pc, int32(unix.SIGSEGV), info)
-	} else if !ring0.IsCanonical(regs.Sp) {
-		return nonCanonical(regs.Sp, int32(unix.SIGSEGV), info)
+// checkUserRegs reports whether user control registers are canonical, filling
+// info for the first one that is not.
+//
+// +checkescape:hard
+func checkUserRegs(regs *arch.Registers, info *linux.SignalInfo) bool {
+	switch {
+	case !ring0.IsCanonical(regs.Pc):
+		nonCanonical(regs.Pc, int32(unix.SIGSEGV), info)
+	case !ring0.IsCanonical(regs.Sp):
+		nonCanonical(regs.Sp, int32(unix.SIGSEGV), info)
+	default:
+		return true
 	}
+	return false
+}
 
+// SwitchToUser checks user registers, then switches to user mode.
+func (c *vCPU) SwitchToUser(switchOpts ring0.SwitchOpts, info *linux.SignalInfo) (hostarch.AccessType, error) {
+	if !checkUserRegs(switchOpts.Registers, info) {
+		return hostarch.NoAccess, platform.ErrContextSignal
+	}
+	return c.switchToUser(switchOpts, info)
+}
+
+// switchToUser switches to user mode. User registers must pass checkUserRegs.
+func (c *vCPU) switchToUser(switchOpts ring0.SwitchOpts, info *linux.SignalInfo) (hostarch.AccessType, error) {
 	// Assign PCIDs.
 	if c.PCIDs != nil {
 		var requireFlushPCID bool // Force a flush?

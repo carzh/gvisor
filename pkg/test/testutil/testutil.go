@@ -26,7 +26,6 @@ import (
 	"hash/fnv"
 	"io"
 	"log"
-	"math"
 	"net/http"
 	"os"
 	"os/exec"
@@ -42,6 +41,7 @@ import (
 	"github.com/cenkalti/backoff"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"golang.org/x/sys/unix"
+
 	"gvisor.dev/gvisor/pkg/rand"
 	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/runsc/config"
@@ -300,27 +300,35 @@ func isCgroupV2() bool {
 
 // ConfigForBenchmark returns the default configuration to use in benchmarks.
 // Debugging, tracing, and logging are disabled, and GKE production flags are
-// enabled to ensure accurate performance measurements.
+// enabled to ensure accurate performance measurements. Flags are applied
+// through the FlagSet so Config.IsFlagExplicitlySet retains them even when a
+// value matches the compiled default.
 func ConfigForBenchmark(b *testing.B) *config.Config {
 	testFlags := flag.NewFlagSet("bench", flag.ContinueOnError)
 	config.RegisterFlags(testFlags)
+	for _, kv := range []struct{ name, val string }{
+		{"allow-packet-socket-write", "true"},
+		{"allow-suid", "true"},
+		{"debug", "false"},
+		{"host-settings", config.HostSettingsEnforce.String()},
+		{"log-packets", "false"},
+		{"net-raw", "true"},
+		{"network", config.NetworkNone.String()},
+		{"oci-seccomp", "true"},
+		{"strace", "false"},
+		{"systemd-cgroup", strconv.FormatBool(isCgroupV2())},
+		// TODO: b/567596480 - Investigate running benchmarks with TestOnlyAllowRunAsCurrentUserWithoutChroot = false
+		{"TESTONLY-unsafe-nonroot", "true"},
+		{"watchdog-action", "panic"},
+	} {
+		if err := testFlags.Set(kv.name, kv.val); err != nil {
+			b.Fatalf("error setting benchmark flag %s=%q: %v", kv.name, kv.val, err)
+		}
+	}
 	conf, err := config.NewFromFlags(testFlags)
 	if err != nil {
 		b.Fatalf("error loading configuration from flags: %v", err)
 	}
-	conf.AllowPacketEndpointWrite = true
-	conf.AllowSUID = true
-	conf.Debug = false
-	conf.EnableRaw = true
-	conf.HostSettings = config.HostSettingsEnforce
-	conf.LogPackets = false
-	conf.Network = config.NetworkNone
-	conf.OCISeccomp = true
-	conf.Strace = false
-	conf.SystemdCgroup = isCgroupV2()
-	// TODO: b/567596480 - Investigate running benchmarks with TestOnlyAllowRunAsCurrentUserWithoutChroot = false
-	conf.TestOnlyAllowRunAsCurrentUserWithoutChroot = true
-	conf.WatchdogAction = "panic"
 	return conf
 }
 
@@ -870,13 +878,16 @@ func TestIndicesForShard(numTests int) ([]int, error) {
 	shardIndex = partitionSize*(*partition-1) + shardIndex
 
 	// Calculate!
+	offset := 0
+	if target, ok := os.LookupEnv("TEST_TARGET"); ok {
+		h := fnv.New32a()
+		h.Write([]byte(target))
+		offset = int(h.Sum32() % uint32(shardTotal))
+	}
+
 	var indices []int
-	numBlocks := int(math.Ceil(float64(numTests) / float64(shardTotal)))
-	for i := 0; i < numBlocks; i++ {
-		pick := i*shardTotal + shardIndex
-		if pick < numTests {
-			indices = append(indices, pick)
-		}
+	for i := (shardIndex - offset + shardTotal) % shardTotal; i < numTests; i += shardTotal {
+		indices = append(indices, i)
 	}
 	return indices, nil
 }

@@ -22,15 +22,18 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/docker/docker/api/types/mount"
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/test/dockerutil"
 	"gvisor.dev/gvisor/pkg/test/sandboxposture"
 	"gvisor.dev/gvisor/pkg/test/testutil"
+	"gvisor.dev/gvisor/runsc/boot/sentryapi"
 	"gvisor.dev/gvisor/runsc/cgroup"
 	"gvisor.dev/gvisor/runsc/config"
 	"gvisor.dev/gvisor/runsc/flag"
@@ -71,12 +74,82 @@ func TestSandboxPostureDocker(t *testing.T) {
 		t.Skipf("This kernel cannot report %s, so a collected posture would not be exhaustive", strings.Join(missing, ", "))
 	}
 	conf := postureConfig(t)
+	testSandboxPostureDocker(t, conf, dockerutil.RunOpts{
+		Image: "basic/alpine",
+	}, false /* noDirectFSMounts */)
+}
+
+// TestSandboxPostureDockerSuppressedDirectFS checks that a Docker sandbox with
+// --directfs enabled but directfs suppressed on every mount closes
+// /proc/self/fd and holds no host directory FDs.
+func TestSandboxPostureDockerSuppressedDirectFS(t *testing.T) {
+	if missing := sandboxposture.UnsupportedFeatures(); len(missing) > 0 {
+		t.Skipf("This kernel cannot report %s, so a collected posture would not be exhaustive", strings.Join(missing, ", "))
+	}
+	conf := postureConfig(t)
+	if !conf.DirectFS {
+		t.Skip("DirectFS is disabled; suppressing directfs per mount is redundant")
+	}
+	dir, err := os.MkdirTemp(testutil.TmpDir(), "posture-suppressed-directfs")
+	if err != nil {
+		t.Fatalf("Creating temp directory: %v", err)
+	}
+	defer os.RemoveAll(dir)
+	if err := os.Chmod(dir, 0o755); err != nil {
+		t.Fatalf("Chmod(%q): %v", dir, err)
+	}
+	dir, err = filepath.EvalSymlinks(dir)
+	if err != nil {
+		t.Fatalf("EvalSymlinks(%q): %v", dir, err)
+	}
+	annotations := map[string]string{
+		sentryapi.RootfsPrefix + "source":   "/",
+		sentryapi.RootfsPrefix + "type":     "bind",
+		sentryapi.RootfsPrefix + "directfs": "off",
+	}
+	// Docker automatically bind-mounts /etc/hostname, /etc/hosts, and
+	// /etc/resolv.conf from container-specific host paths that are not known
+	// until container creation. Override them with known paths so directfs can
+	// be suppressed on every mount.
+	var mounts []mount.Mount
+	for _, f := range []struct {
+		name    string
+		target  string
+		content string
+	}{
+		{name: "hostname", target: "/etc/hostname", content: "gvisor-posture\n"},
+		{name: "hosts", target: "/etc/hosts", content: "127.0.0.1 localhost\n"},
+		{name: "resolv", target: "/etc/resolv.conf", content: "nameserver 8.8.8.8\n"},
+	} {
+		src := filepath.Join(dir, f.name)
+		if err := os.WriteFile(src, []byte(f.content), 0o644); err != nil {
+			t.Fatalf("WriteFile(%q): %v", src, err)
+		}
+		mounts = append(mounts, mount.Mount{
+			Type:     mount.TypeBind,
+			Source:   src,
+			Target:   f.target,
+			ReadOnly: true,
+		})
+		prefix := sentryapi.MountPrefix + f.name + "."
+		annotations[prefix+"source"] = src
+		annotations[prefix+"type"] = "bind"
+		annotations[prefix+"share"] = "shared"
+		annotations[prefix+"directfs"] = "off"
+	}
+	testSandboxPostureDocker(t, conf, dockerutil.RunOpts{
+		Image:       "basic/alpine",
+		Mounts:      mounts,
+		Annotations: annotations,
+	}, true /* noDirectFSMounts */)
+}
+
+func testSandboxPostureDocker(t *testing.T, conf *config.Config, runOpts dockerutil.RunOpts, noDirectFSMounts bool) {
+	t.Helper()
 	ctx := context.Background()
 	d := dockerutil.MakeContainer(ctx, t)
 	defer d.CleanUp(ctx)
-	if err := d.Spawn(ctx, dockerutil.RunOpts{
-		Image: "basic/alpine",
-	}, "sleep", "10000"); err != nil {
+	if err := d.Spawn(ctx, runOpts, "sleep", "10000"); err != nil {
 		t.Fatalf("docker run failed: %v", err)
 	}
 	pid, err := d.SandboxPid(ctx)
@@ -105,6 +178,7 @@ func TestSandboxPostureDocker(t *testing.T) {
 
 	want := sandboxposture.Expected(sandboxposture.ExpectedOpts{
 		DirectFS:             conf.DirectFS,
+		NoDirectFSMounts:     noDirectFSMounts,
 		NetworkMode:          conf.Network.String(),
 		EnableRaw:            conf.EnableRaw,
 		RequiresCapSysPtrace: sandboxposture.PlatformCapSysPtrace[conf.Platform],
@@ -138,7 +212,7 @@ func TestSandboxPostureDocker(t *testing.T) {
 	}
 	checkThreads(t, "after start", pid, got)
 	if !conf.IgnoreCgroups {
-		checkDeviceCgroup(t, pid, shimPID)
+		checkCgroupConfinement(t, pid, shimPID)
 	}
 
 	// Check the threads a second time after forcing the sandbox to create more
@@ -285,7 +359,7 @@ func TestSandboxPostureDo(t *testing.T) {
 	}
 	checkThreads(t, "under `runsc do`", pid, got)
 	if !conf.IgnoreCgroups {
-		checkDeviceCgroup(t, pid, cmd.Process.Pid)
+		checkCgroupConfinement(t, pid, cmd.Process.Pid)
 	}
 	if err := cmd.Process.Kill(); err != nil {
 		t.Fatalf("Killing the `runsc do` process: %v", err)
@@ -309,10 +383,11 @@ func TestSandboxPostureDo(t *testing.T) {
 	}
 }
 
-// checkDeviceCgroup requires that the gofers under root are confined like the
-// sandbox, and that the sandbox's cgroup denies any process in it a device
+// checkCgroupConfinement requires that the sandbox and the gofers under root
+// are at the root of their cgroup namespaces, that the gofers are confined like
+// the sandbox, and that the sandbox's cgroup denies any process in it a device
 // outside the whitelist.
-func checkDeviceCgroup(t *testing.T, sandboxPID, root int) {
+func checkCgroupConfinement(t *testing.T, sandboxPID, root int) {
 	t.Helper()
 	gofers, err := goferPIDsUnder(root)
 	if err != nil {
@@ -321,7 +396,9 @@ func checkDeviceCgroup(t *testing.T, sandboxPID, root int) {
 	if len(gofers) == 0 {
 		t.Fatalf("Found no gofer under PID %d", root)
 	}
+	checkCgroupNamespaceRoot(t, "Sandbox", sandboxPID)
 	for _, pid := range gofers {
+		checkCgroupNamespaceRoot(t, "Gofer", pid)
 		got, err := sandboxposture.DeviceCgroupOf(pid, procPath())
 		if err != nil {
 			t.Fatalf("Device cgroup of gofer %d: %v", pid, err)
@@ -361,6 +438,62 @@ func checkDeviceCgroup(t *testing.T, sandboxPID, root int) {
 	if err := unix.Mknod(path, unix.S_IFCHR|0600, int(unix.Mkdev(1, 7))); !errors.Is(err, unix.EPERM) {
 		t.Errorf("mknod of /dev/full in the sandbox's cgroup: got %v, want %v", err, unix.EPERM)
 	}
+	for _, flags := range []int{unix.O_RDONLY, unix.O_WRONLY} {
+		fd, err := unix.Open("/dev/cpu_dma_latency", flags|unix.O_CLOEXEC, 0)
+		if err == nil {
+			unix.Close(fd)
+		}
+		if errors.Is(err, unix.ENOENT) {
+			t.Logf("/dev/cpu_dma_latency does not exist; not checking it")
+			break
+		}
+		if !errors.Is(err, unix.EPERM) {
+			t.Errorf("open(/dev/cpu_dma_latency, %#x) in the sandbox's cgroup: got %v, want %v", flags, err, unix.EPERM)
+		}
+	}
+}
+
+// checkCgroupNamespaceRoot requires that the cgroup namespace of the process is
+// rooted at its cgroups, so that it cannot move out of them on hosts that mount
+// cgroup2 with `nsdelegate`.
+func checkCgroupNamespaceRoot(t *testing.T, role string, pid int) {
+	t.Helper()
+	cgroups, err := cgroupsInOwnNamespace(pid)
+	if err != nil {
+		t.Fatalf("%s %d: reading cgroups from its cgroup namespace: %v", role, pid, err)
+	}
+	for _, line := range strings.Split(strings.TrimSpace(cgroups), "\n") {
+		if !strings.HasSuffix(line, ":/") {
+			t.Errorf("%s %d: cgroup %q is not the root of its cgroup namespace", role, pid, line)
+		}
+	}
+}
+
+// cgroupsInOwnNamespace returns `/proc/<pid>/cgroup` as read from the cgroup
+// namespace of the process.
+func cgroupsInOwnNamespace(pid int) (string, error) {
+	type result struct {
+		cgroups string
+		err     error
+	}
+	ch := make(chan result)
+	go func() {
+		runtime.LockOSThread() // Don't unlock as this thread moves to a different namespace.
+		ns, err := os.Open(procPath(strconv.Itoa(pid), "ns", "cgroup"))
+		if err != nil {
+			ch <- result{err: err}
+			return
+		}
+		defer ns.Close()
+		if err := unix.Setns(int(ns.Fd()), unix.CLONE_NEWCGROUP); err != nil {
+			ch <- result{err: fmt.Errorf("cannot enter cgroup namespace: %w", err)}
+			return
+		}
+		cgroups, err := os.ReadFile(procPath(strconv.Itoa(pid), "cgroup"))
+		ch <- result{string(cgroups), err}
+	}()
+	r := <-ch
+	return r.cgroups, r.err
 }
 
 // goferPIDsUnder returns the PIDs of the gofers descended from root.

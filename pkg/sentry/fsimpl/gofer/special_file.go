@@ -315,6 +315,13 @@ func (fd *specialFileFD) pwrite(ctx context.Context, src usermem.IOSequence, off
 		return 0, offset, linuxerr.EOPNOTSUPP
 	}
 
+	// As in Linux, a write of no bytes changes nothing, including the file
+	// offset when O_APPEND is set, and the file size. Compare Linux's
+	// fs/read_write.c:generic_write_checks_count().
+	if src.NumBytes() == 0 {
+		return 0, offset, nil
+	}
+
 	d := fd.dentry()
 	if fd.isRegularFile {
 		// If the regular file fd was opened with O_APPEND, make sure the file
@@ -379,6 +386,12 @@ func (fd *specialFileFD) pwrite(ctx context.Context, src usermem.IOSequence, off
 		}
 	}
 	if linuxerr.Equals(linuxerr.EAGAIN, err) {
+		err = linuxerr.ErrWouldBlock
+	}
+	if err == nil && n < src.NumBytes() && d.inode.fileType() == linux.S_IFIFO {
+		// The host FD is non-blocking, so the host write stops when the pipe
+		// is full. Return ErrWouldBlock so that a blocking write waits and
+		// writes the rest, as Linux does.
 		err = linuxerr.ErrWouldBlock
 	}
 	// Update offset if the offset is valid.

@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net/netip"
 	"os"
 	"runtime"
 	"strings"
@@ -26,6 +27,7 @@ import (
 	"time"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/rand"
 	"gvisor.dev/gvisor/pkg/refs"
@@ -175,7 +177,7 @@ func (e *endpointTester) CheckReadError(t *testing.T, want tcpip.Error) {
 	if got != want {
 		t.Fatalf("ep.Read = %s, want %s", got, want)
 	}
-	if diff := cmp.Diff(tcpip.ReadResult{}, res); diff != "" {
+	if diff := cmp.Diff(tcpip.ReadResult{}, res, cmpopts.EquateComparable(netip.Addr{})); diff != "" {
 		t.Errorf("ep.Read: unexpected non-zero result (-want +got):\n%s", diff)
 	}
 }
@@ -192,7 +194,7 @@ func (e *endpointTester) CheckRead(t *testing.T) []byte {
 	if diff := cmp.Diff(tcpip.ReadResult{
 		Count: buf.Len(),
 		Total: buf.Len(),
-	}, res, checker.IgnoreCmpPath("ControlMessages")); diff != "" {
+	}, res, checker.IgnoreCmpPath("ControlMessages"), cmpopts.EquateComparable(netip.Addr{})); diff != "" {
 		t.Errorf("ep.Read: unexpected result (-want +got):\n%s", diff)
 	}
 	return buf.Bytes()
@@ -353,12 +355,7 @@ func TestConnectICMPError(t *testing.T) {
 			runtime.Gosched()
 		}
 	}
-	id := stack.TransportEndpointID{
-		LocalAddress:  context.StackAddr,
-		LocalPort:     context.StackPort,
-		RemoteAddress: context.TestAddr,
-		RemotePort:    context.TestPort,
-	}
+	id := stack.TransportEndpointID{Local: netip.AddrPortFrom(context.StackAddr, context.StackPort), Remote: netip.AddrPortFrom(context.TestAddr, context.TestPort)}
 	waitFor("endpoint registration", func() bool {
 		return c.Stack().FindTransportEndpoint(ipv4.ProtocolNumber, tcp.ProtocolNumber, id, 1) != nil
 	})
@@ -933,6 +930,62 @@ func TestConnectResetAfterClose(t *testing.T) {
 	}
 }
 
+// TestFinAckNotifiesInternalEvent tests that the endpoint notifies
+// waiter.EventInternal when the peer acknowledges its FIN in FIN-WAIT-1.
+func TestFinAckNotifiesInternalEvent(t *testing.T) {
+	c := context.New(t, e2e.DefaultMTU)
+	defer c.Cleanup()
+
+	c.CreateConnected(context.TestInitialSequenceNumber, 30000, -1 /* epRcvBuf */)
+	ep := c.EP
+	c.EP = nil
+
+	waitEntry, notifyCh := waiter.NewChannelEntry(waiter.EventInternal)
+	c.WQ.EventRegister(&waitEntry)
+	defer c.WQ.EventUnregister(&waitEntry)
+
+	// Close the endpoint and make sure we get a FIN segment.
+	ep.Close()
+	iss := seqnum.Value(context.TestInitialSequenceNumber).Add(1)
+	v := c.GetPacket()
+	defer v.Release()
+	checker.IPv4(t, v,
+		checker.TCP(
+			checker.DstPort(context.TestPort),
+			checker.TCPSeqNum(uint32(c.IRS)+1),
+			checker.TCPAckNum(uint32(iss)),
+			checker.TCPFlags(header.TCPFlagAck|header.TCPFlagFin),
+		),
+	)
+	if got, want := tcp.EndpointState(ep.State()), tcp.StateFinWait1; got != want {
+		t.Fatalf("got State() = %s, want %s", got, want)
+	}
+	select {
+	case <-notifyCh:
+		t.Fatal("got EventInternal before the FIN was acknowledged")
+	default:
+	}
+
+	// Acknowledge the FIN, but don't send our own.
+	c.SendPacket(nil, &context.Headers{
+		SrcPort: context.TestPort,
+		DstPort: c.Port,
+		Flags:   header.TCPFlagAck,
+		SeqNum:  iss,
+		AckNum:  c.IRS.Add(2),
+		RcvWnd:  30000,
+	})
+
+	select {
+	case <-notifyCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for EventInternal after the FIN was acknowledged")
+	}
+	if got, want := tcp.EndpointState(ep.State()), tcp.StateFinWait2; got != want {
+		t.Errorf("got State() = %s, want %s", got, want)
+	}
+}
+
 // TestCurrentConnectedIncrement tests increment of the current
 // established and connected counters.
 func TestCurrentConnectedIncrement(t *testing.T) {
@@ -1204,7 +1257,7 @@ func TestUserSuppliedMSSOnConnect(t *testing.T) {
 	ips := []struct {
 		name        string
 		createEP    func(*context.Context)
-		connectAddr tcpip.Address
+		connectAddr netip.Addr
 		checker     func(*testing.T, *context.Context, uint16, int)
 		maxMSS      uint16
 	}{
@@ -1925,7 +1978,7 @@ func TestListenerReadinessOnEvent(t *testing.T) {
 		}
 		protocolAddr := tcpip.ProtocolAddress{
 			Protocol:          ipv4.ProtocolNumber,
-			AddressWithPrefix: tcpip.Address(context.StackAddr).WithPrefix(),
+			AddressWithPrefix: tcpip.FullPrefix(netip.Addr(context.StackAddr)),
 		}
 		if err := s.AddProtocolAddress(id, protocolAddr, stack.AddressProperties{}); err != nil {
 			t.Fatalf("AddProtocolAddress(%d, %+v, {}): %s", id, protocolAddr, err)
@@ -2784,21 +2837,15 @@ func TestSmallReceiveBufferReadiness(t *testing.T) {
 	}
 
 	protocolAddr := tcpip.ProtocolAddress{
-		Protocol: ipv4.ProtocolNumber,
-		AddressWithPrefix: tcpip.AddressWithPrefix{
-			Address:   tcpip.AddrFromSlice([]byte("\x7f\x00\x00\x01")),
-			PrefixLen: 32,
-		},
+		Protocol:          ipv4.ProtocolNumber,
+		AddressWithPrefix: netip.PrefixFrom(netip.AddrFrom4([4]byte{127, 0, 0, 1}), 32),
 	}
 	if err := s.AddProtocolAddress(nicID, protocolAddr, stack.AddressProperties{}); err != nil {
 		t.Fatalf("AddProtocolAddress(%d, %+v, {}) failed: %s", nicID, protocolAddr, err)
 	}
 
 	{
-		subnet, err := tcpip.NewSubnet(tcpip.AddrFromSlice([]byte("\x7f\x00\x00\x00")), tcpip.MaskFrom("\xff\x00\x00\x00"))
-		if err != nil {
-			t.Fatalf("tcpip.NewSubnet failed: %s", err)
-		}
+		subnet := header.IPv4LoopbackSubnet
 		s.SetRouteTable([]tcpip.Route{
 			{
 				Destination: subnet,
@@ -3052,6 +3099,99 @@ func TestSmallSegReceiveWindowAdvertisement(t *testing.T) {
 	// the window.
 	if got, want := getIncomingRcvWnd(), maxRcv-uint32(len(payload)); got != want {
 		t.Fatalf("got incomingRcvwnd %d want %d", got, want)
+	}
+}
+
+// TestSmallSegmentsQueuedWhileNotReading tests that a receiver that is not
+// reading queues every segment sent within its advertised window, however
+// small the segments are.
+func TestSmallSegmentsQueuedWhileNotReading(t *testing.T) {
+	c := context.New(t, e2e.DefaultMTU)
+	defer c.Cleanup()
+
+	// Each segment fits the window, but 3000 of them overflow the receive buffer
+	// if each is charged its full overhead.
+	const (
+		segs   = 3000
+		rcvBuf = 64 << 10
+	)
+	delay := tcpip.TCPDelayedACKEnabled(false)
+	if err := c.Stack().SetTransportProtocolOption(tcp.ProtocolNumber, &delay); err != nil {
+		t.Fatalf("SetTransportProtocolOption(%d, &%T(false)): %s", tcp.ProtocolNumber, delay, err)
+	}
+	c.CreateConnected(context.TestInitialSequenceNumber, 30000, rcvBuf)
+	payload := []byte("+PONG\r\n")
+	seq := seqnum.Value(context.TestInitialSequenceNumber).Add(1)
+	for i := 0; i < segs; i++ {
+		c.SendPacket(payload, &context.Headers{
+			SrcPort: context.TestPort,
+			DstPort: c.Port,
+			SeqNum:  seq,
+			AckNum:  c.IRS.Add(1),
+			Flags:   header.TCPFlagAck,
+			RcvWnd:  30000,
+		})
+		seq = seq.Add(seqnum.Size(len(payload)))
+		v := c.GetPacket()
+		checker.IPv4(t, v, checker.TCP(checker.TCPAckNum(uint32(seq))))
+		v.Release()
+	}
+	if got, err := c.EP.GetSockOptInt(tcpip.ReceiveQueueSizeOption); err != nil || got != segs*len(payload) {
+		t.Fatalf("GetSockOptInt(ReceiveQueueSizeOption) = (%d, %v), want (%d, nil)", got, err, segs*len(payload))
+	}
+}
+
+// TestCoalesceSkipsSegmentBeingRead tests that a reader that consumes small
+// segments as they arrive, but always leaves part of one unread, keeps the
+// receive window open.
+func TestCoalesceSkipsSegmentBeingRead(t *testing.T) {
+	c := context.New(t, e2e.DefaultMTU)
+	defer c.Cleanup()
+
+	delay := tcpip.TCPDelayedACKEnabled(false)
+	if err := c.Stack().SetTransportProtocolOption(tcp.ProtocolNumber, &delay); err != nil {
+		t.Fatalf("SetTransportProtocolOption(%d, &%T(false)): %s", tcp.ProtocolNumber, delay, err)
+	}
+	c.CreateConnected(context.TestInitialSequenceNumber, 30000, 32<<10)
+	payload := []byte("+PONG\r\n")
+	seq := seqnum.Value(context.TestInitialSequenceNumber).Add(1)
+	// send sends payload and returns the window advertised in the ACK for it.
+	send := func() uint16 {
+		c.SendPacket(payload, &context.Headers{
+			SrcPort: context.TestPort,
+			DstPort: c.Port,
+			SeqNum:  seq,
+			AckNum:  c.IRS.Add(1),
+			Flags:   header.TCPFlagAck,
+			RcvWnd:  30000,
+		})
+		seq = seq.Add(seqnum.Size(len(payload)))
+		v := c.GetPacket()
+		defer v.Release()
+		checker.IPv4(t, v, checker.TCP(checker.TCPAckNum(uint32(seq))))
+		return header.TCP(header.IPv4(v.AsSlice()).Payload()).WindowSize()
+	}
+	read := func(n int) {
+		var buf bytes.Buffer
+		if _, err := c.EP.Read(&tcpip.LimitedWriter{W: &buf, N: int64(n)}, tcpip.ReadOptions{}); err != nil {
+			t.Fatalf("Read: %s", err)
+		}
+		if buf.Len() != n {
+			t.Fatalf("Read returned %d bytes, want %d", buf.Len(), n)
+		}
+		// Discard any window update the read triggered.
+		for v := c.GetPacketNonBlocking(); v != nil; v = c.GetPacketNonBlocking() {
+			v.Release()
+		}
+	}
+
+	initial := send()
+	read(len(payload) - 1)
+	for i := 0; i < 6000; i++ {
+		if wnd := send(); wnd < initial/2 {
+			t.Fatalf("after %d segments, window = %d, want >= %d", i+1, wnd, initial/2)
+		}
+		read(len(payload))
 	}
 }
 
@@ -4264,7 +4404,7 @@ func TestDefaultTTL(t *testing.T) {
 	for _, test := range []struct {
 		name     string
 		protoNum tcpip.NetworkProtocolNumber
-		addr     tcpip.Address
+		addr     netip.Addr
 	}{
 		{"ipv4", ipv4.ProtocolNumber, context.TestAddr},
 		{"ipv6", ipv6.ProtocolNumber, context.TestV6Addr},
@@ -4326,7 +4466,7 @@ func TestSetTTL(t *testing.T) {
 	for _, test := range []struct {
 		name          string
 		protoNum      tcpip.NetworkProtocolNumber
-		addr          tcpip.Address
+		addr          netip.Addr
 		relevantOpt   tcpip.SockOptInt
 		irrelevantOpt tcpip.SockOptInt
 	}{
@@ -6125,7 +6265,7 @@ func makeStack() (*stack.Stack, tcpip.Error) {
 
 	for _, ct := range []struct {
 		number         tcpip.NetworkProtocolNumber
-		addrWithPrefix tcpip.AddressWithPrefix
+		addrWithPrefix netip.Prefix
 	}{
 		{ipv4.ProtocolNumber, context.StackAddrWithPrefix},
 		{ipv6.ProtocolNumber, context.StackV6AddrWithPrefix},
@@ -6228,16 +6368,16 @@ func TestConnectAvoidsBoundPorts(t *testing.T) {
 		panic("unreachable")
 	}
 
-	address := func(t *testing.T, addressType string, isAny bool) tcpip.Address {
+	address := func(t *testing.T, addressType string, isAny bool) netip.Addr {
 		switch addressType {
 		case "v4":
 			if isAny {
-				return tcpip.Address{}
+				return netip.Addr{}
 			}
 			return context.StackAddr
 		case "v6":
 			if isAny {
-				return tcpip.Address{}
+				return netip.Addr{}
 			}
 			return context.StackV6Addr
 		case "mapped":
@@ -6437,16 +6577,16 @@ func TestTCPEndpointProbe(t *testing.T) {
 		//
 		// We don't do an extensive validation of every field but a
 		// basic sanity test.
-		if got, want := state.ID.LocalAddress, tcpip.Address(context.StackAddr); got != want {
+		if got, want := state.ID.Local.Addr(), netip.Addr(context.StackAddr); got != want {
 			t.Fatalf("got LocalAddress: %q, want: %q", got, want)
 		}
-		if got, want := state.ID.LocalPort, port; got != want {
+		if got, want := state.ID.Local.Port(), port; got != want {
 			t.Fatalf("got LocalPort: %d, want: %d", got, want)
 		}
-		if got, want := state.ID.RemoteAddress, tcpip.Address(context.TestAddr); got != want {
+		if got, want := state.ID.Remote.Addr(), netip.Addr(context.TestAddr); got != want {
 			t.Fatalf("got RemoteAddress: %q, want: %q", got, want)
 		}
-		if got, want := state.ID.RemotePort, uint16(context.TestPort); got != want {
+		if got, want := state.ID.Remote.Port(), uint16(context.TestPort); got != want {
 			t.Fatalf("got RemotePort: %d, want: %d", got, want)
 		}
 
@@ -6992,13 +7132,13 @@ func TestListenBacklogFull(t *testing.T) {
 func TestListenNoAcceptNonUnicastV4(t *testing.T) {
 	multicastAddr := tcpiptestutil.MustParse4("224.0.1.2")
 	otherMulticastAddr := tcpiptestutil.MustParse4("224.0.1.3")
-	subnet := context.StackAddrWithPrefix.Subnet()
-	subnetBroadcastAddr := subnet.Broadcast()
+	subnet := context.StackAddrWithPrefix.Masked()
+	subnetBroadcastAddr := header.IPv4SubnetBroadcast(subnet)
 
 	tests := []struct {
 		name    string
-		srcAddr tcpip.Address
-		dstAddr tcpip.Address
+		srcAddr netip.Addr
+		dstAddr netip.Addr
 	}{
 		{
 			name:    "SourceUnspecified",
@@ -7109,8 +7249,8 @@ func TestListenNoAcceptNonUnicastV6(t *testing.T) {
 
 	tests := []struct {
 		name    string
-		srcAddr tcpip.Address
-		dstAddr tcpip.Address
+		srcAddr netip.Addr
+		dstAddr netip.Addr
 	}{
 		{
 			"SourceUnspecified",

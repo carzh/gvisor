@@ -60,6 +60,7 @@
 #include "test/util/eventfd_util.h"
 #include "test/util/file_descriptor.h"
 #include "test/util/fs_util.h"
+#include "test/util/fuse_util.h"
 #include "test/util/linux_capability_util.h"
 #include "test/util/logging.h"
 #include "test/util/mount_util.h"
@@ -70,6 +71,7 @@
 #include "test/util/test_util.h"
 #include "test/util/thread_util.h"
 
+using ::testing::AnyOf;
 using ::testing::Ge;
 
 // Old versions of glibc do not define this flag.
@@ -84,81 +86,6 @@ namespace {
 
 int fallocate(int fd, int mode, off_t offset, off_t len) {
   return RetryEINTR(syscall)(__NR_fallocate, fd, mode, offset, len);
-}
-
-void FuseRespond(int fd, uint64_t unique, const void* payload = nullptr,
-                 size_t size = 0, int error = 0) {
-  fuse_out_header out_hdr = {
-      .len = static_cast<uint32_t>(sizeof(out_hdr) + size),
-      .error = error,
-      .unique = unique,
-  };
-  struct iovec iov[] = {
-      {.iov_base = &out_hdr, .iov_len = sizeof(out_hdr)},
-      {.iov_base = const_cast<void*>(payload), .iov_len = size},
-  };
-  ASSERT_THAT(writev(fd, iov, payload ? 2 : 1),
-              SyscallSucceedsWithValue(out_hdr.len));
-}
-
-void FuseInit(int fd) {
-  alignas(fuse_in_header) char req_buf[FUSE_MIN_READ_BUFFER];
-  ASSERT_THAT(read(fd, req_buf, sizeof(req_buf)),
-              SyscallSucceedsWithValue(Ge(sizeof(fuse_in_header))));
-
-  fuse_in_header* in_hdr = reinterpret_cast<fuse_in_header*>(req_buf);
-  ASSERT_EQ(in_hdr->opcode, FUSE_INIT);
-
-  fuse_init_out out_payload = {
-      .major = FUSE_KERNEL_VERSION,
-      .minor = FUSE_KERNEL_MINOR_VERSION,
-  };
-  FuseRespond(fd, in_hdr->unique, &out_payload, sizeof(out_payload));
-}
-
-// Takes ownership of an initialized device. The callback returns false to stop
-// serving requests; a fatal assertion also stops the loop. Closing the device
-// on exit aborts any client still waiting for a reply.
-void RunFuseServer(
-    int device_fd, int stop_fd,
-    const std::function<bool(int, const fuse_in_header&)>& respond) {
-  const FileDescriptor fd(device_fd);
-  ASSERT_THAT(fcntl(fd.get(), F_SETFL, O_NONBLOCK), SyscallSucceeds());
-  alignas(fuse_in_header) char req_buf[65536];
-  while (!::testing::Test::HasFatalFailure()) {
-    struct pollfd fds[] = {
-        {.fd = fd.get(), .events = POLLIN},
-        {.fd = stop_fd, .events = POLLIN},
-    };
-    ASSERT_THAT(RetryEINTR(poll)(fds, 2, -1), SyscallSucceeds());
-    if ((fds[1].revents & POLLIN) && !(fds[0].revents & POLLIN)) break;
-    ssize_t res = RetryEINTR(read)(fd.get(), req_buf, sizeof(req_buf));
-    if (res < 0 && errno == EAGAIN) continue;
-    ASSERT_THAT(res, SyscallSucceedsWithValue(Ge(sizeof(fuse_in_header))));
-    const auto& in = *reinterpret_cast<fuse_in_header*>(req_buf);
-    ASSERT_EQ(static_cast<size_t>(res), in.len);
-    if (in.opcode == FUSE_FORGET) {
-      EXPECT_NE(in.nodeid, 0U);
-      continue;
-    }
-    if (in.opcode == FUSE_BATCH_FORGET) {
-      ASSERT_GE(in.len, sizeof(fuse_in_header) + sizeof(fuse_batch_forget_in));
-      const auto& batch =
-          *reinterpret_cast<const fuse_batch_forget_in*>(&in + 1);
-      ASSERT_GE(
-          (in.len - sizeof(fuse_in_header) - sizeof(fuse_batch_forget_in)) /
-              sizeof(fuse_forget_one),
-          batch.count);
-      const auto* forgets =
-          reinterpret_cast<const fuse_forget_one*>(&batch + 1);
-      for (uint32_t i = 0; i < batch.count; ++i) {
-        EXPECT_NE(forgets[i].nodeid, 0U);
-      }
-      continue;
-    }
-    SCOPED_TRACE(absl::StrFormat("FUSE opcode %u", in.opcode));
-    if (!respond(fd.get(), in)) break;
-  }
 }
 
 TEST(FuseTest, EpollAfterAbort) {
@@ -554,6 +481,65 @@ TEST(FuseTest, AccessUnsupported) {
   // The cached capability applies to another inode and a different mask.
   const std::string file_path = JoinPath(mount_point.path(), "testfile");
   EXPECT_THAT(access(file_path.c_str(), W_OK), SyscallSucceeds());
+}
+
+// Serves FUSE_ACCESS and FUSE_STATFS, and fails FUSE_GETATTR with EIO.
+bool RespondFailingGetattr(int fd, const fuse_in_header& in) {
+  if (in.opcode == FUSE_ACCESS) {
+    FuseRespond(fd, in.unique);
+  } else if (in.opcode == FUSE_STATFS) {
+    fuse_statfs_out out = {};
+    out.st.bsize = 4096;
+    out.st.frsize = 4096;
+    out.st.namelen = 255;
+    FuseRespond(fd, in.unique, &out, sizeof(out));
+  } else if (in.opcode == FUSE_GETATTR) {
+    FuseRespond(fd, in.unique, nullptr, 0, -EIO);
+  } else {
+    FuseRespond(fd, in.unique, nullptr, 0, -ENOSYS);
+  }
+  return true;
+}
+
+// An overlay mount whose top layer is a FUSE filesystem that fails requests
+// made while setting up the overlay root must not crash the kernel.
+TEST(FuseTest, OverlayLowerRootGetattrFails) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+  SKIP_IF(IsRunningWithSaveRestore());
+
+  FileDescriptor fd = ASSERT_NO_ERRNO_AND_VALUE(Open("/dev/fuse", O_RDWR));
+  auto fuse_dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  auto mount_opts =
+      absl::StrFormat("fd=%d,user_id=0,group_id=0,rootmode=40000", fd.get());
+  auto fuse_mount = ASSERT_NO_ERRNO_AND_VALUE(
+      Mount("fuse", fuse_dir.path(), "fuse", MS_NODEV | MS_NOSUID, mount_opts,
+            0 /* umountflags */));
+  ASSERT_NO_FATAL_FAILURE(FuseInit(fd.get()));
+  const FileDescriptor stop_fd =
+      ASSERT_NO_ERRNO_AND_VALUE(NewEventFD(0, EFD_CLOEXEC));
+
+  ScopedThread fuse_server([&, server_fd = fd.release()] {
+    RunFuseServer(server_fd, stop_fd.get(), RespondFailingGetattr);
+  });
+  Cleanup stop_server([&] {
+    const uint64_t stop = 1;
+    EXPECT_THAT(RetryEINTR(write)(stop_fd.get(), &stop, sizeof(stop)),
+                SyscallSucceedsWithValue(sizeof(stop)));
+  });
+
+  auto bottom_dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  auto overlay_dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  const std::string overlay_opts =
+      absl::StrFormat("lowerdir=%s:%s", fuse_dir.path(), bottom_dir.path());
+  // Linux does not send FUSE_GETATTR for the root of a lower layer here, so
+  // the mount succeeds. gVisor stats the top layer's root and fails with the
+  // error returned by the FUSE server.
+  const int ret = mount("overlay", overlay_dir.path().c_str(), "overlay", 0,
+                        overlay_opts.c_str());
+  EXPECT_THAT(ret, AnyOf(SyscallSucceeds(), SyscallFailsWithErrno(EIO)));
+  if (ret == 0) {
+    EXPECT_THAT(umount(overlay_dir.path().c_str()), SyscallSucceeds());
+  }
 }
 
 TEST(FuseTest, FlushUnsupported) {

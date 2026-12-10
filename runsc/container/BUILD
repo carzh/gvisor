@@ -33,9 +33,11 @@ go_library(
         "//pkg/urpc",
         "//runsc/boot/sentryapi",
         "//runsc/cgroup",
+        "//runsc/cmd/sandboxsetup",
         "//runsc/config",
         "//runsc/console",
         "//runsc/donation",
+        "//runsc/hostsettings",
         "//runsc/profile",
         "//runsc/sandbox",
         "//runsc/specutils",
@@ -263,7 +265,11 @@ go_test(
     ],
     # Only run the default platform for the tsan test, which should
     # be compatible. For non-tsan builds, run all platforms.
-    args = select({
+    args = [
+        # Keep testing.Benchmark calls in TestPhaseSubBenchmark fast while still
+        # running >1 iteration so b.Loop() single-evaluation is exercised.
+        "-test.benchtime=2x",
+    ] + select({
         "//conditions:default": [
             "--test_platforms=%s" % ",".join([p for (p, tags) in platforms.items() if "manual" not in tags]) or default_platform,
         ],
@@ -285,6 +291,7 @@ go_test(
         "//runsc/flag",
         "//runsc/specutils",
         "@com_github_opencontainers_runtime_spec//specs-go:go_default_library",
+        "@org_golang_x_sys//unix:go_default_library",
     ],
 )
 
@@ -318,5 +325,6 @@ go_test(
         "//runsc/flag",
         "//runsc/specutils",
         "@com_github_opencontainers_runtime_spec//specs-go:go_default_library",
+        "@org_golang_x_sys//unix:go_default_library",
     ],
 )

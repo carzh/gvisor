@@ -27,14 +27,17 @@
 #include <netinet/in.h>
 #include <netinet/ip.h>
 #include <netinet/ip_icmp.h>
+#include <netinet/udp.h>
 #include <poll.h>
 #include <sched.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/uio.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <cerrno>
@@ -50,17 +53,20 @@
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
+#include "absl/time/time.h"
 #include "test/syscalls/linux/socket_netlink_route_util.h"
 #include "test/syscalls/linux/socket_netlink_util.h"
 #include "test/util/cleanup.h"
 #include "test/util/file_descriptor.h"
 #include "test/util/linux_capability_util.h"
 #include "test/util/logging.h"
+#include "test/util/memory_util.h"
 #include "test/util/multiprocess_util.h"
 #include "test/util/posix_error.h"
 #include "test/util/save_util.h"
 #include "test/util/socket_util.h"
 #include "test/util/test_util.h"
+#include "test/util/timer_util.h"
 
 namespace gvisor {
 namespace testing {
@@ -85,16 +91,6 @@ PosixErrorOr<std::set<std::string>> DumpLinkNames() {
     names.emplace(link.name);
   }
   return names;
-}
-
-PosixErrorOr<Link> GetLinkByName(const std::string& name) {
-  ASSIGN_OR_RETURN_ERRNO(auto links, DumpLinks());
-  for (const auto& link : links) {
-    if (link.name == name) {
-      return link;
-    }
-  }
-  return PosixError(ENOENT, "interface not found");
 }
 
 struct ping_ip_pkt {
@@ -392,11 +388,13 @@ TEST_F(TuntapTest, CreateInterface) {
   ifr.ifr_flags = IFF_TAP;
   // Empty ifr.ifr_name. Let kernel assign.
 
-  EXPECT_THAT(ioctl(fd.get(), TUNSETIFF, &ifr), SyscallSucceedsWithValue(0));
+  ASSERT_THAT(ioctl(fd.get(), TUNSETIFF, &ifr), SyscallSucceedsWithValue(0));
+  EXPECT_EQ(ifr.ifr_flags, IFF_TAP);
 
   struct ifreq ifr_get = {};
-  EXPECT_THAT(ioctl(fd.get(), TUNGETIFF, &ifr_get),
+  ASSERT_THAT(ioctl(fd.get(), TUNGETIFF, &ifr_get),
               SyscallSucceedsWithValue(0));
+  EXPECT_STREQ(ifr.ifr_name, ifr_get.ifr_name);
 
   std::string ifname = ifr_get.ifr_name;
   EXPECT_THAT(ifname, ::testing::StartsWith("tap"));
@@ -406,6 +404,25 @@ TEST_F(TuntapTest, CreateInterface) {
   EXPECT_EQ(link.flags & IFF_MULTICAST, IFF_MULTICAST);
   fd.reset();
   EXPECT_THAT(GetLinkByName(ifname), PosixErrorIs(ENOENT));
+}
+
+TEST_F(TuntapTest, SetIffReadOnlyRequest) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
+
+  FileDescriptor fd = ASSERT_NO_ERRNO_AND_VALUE(Open(kDevNetTun, O_RDWR));
+  auto request = ASSERT_NO_ERRNO_AND_VALUE(
+      MmapAnon(sizeof(struct ifreq), PROT_READ | PROT_WRITE, MAP_PRIVATE));
+  auto* ifr = static_cast<struct ifreq*>(request.ptr());
+  ifr->ifr_flags = IFF_TUN;
+  ASSERT_THAT(mprotect(request.ptr(), request.len(), PROT_READ),
+              SyscallSucceedsWithValue(0));
+
+  // The copy back to the caller fails after the interface is attached.
+  EXPECT_THAT(ioctl(fd.get(), TUNSETIFF, ifr), SyscallFailsWithErrno(EFAULT));
+  struct ifreq attached = {};
+  ASSERT_THAT(ioctl(fd.get(), TUNGETIFF, &attached),
+              SyscallSucceedsWithValue(0));
+  EXPECT_THAT(attached.ifr_name, ::testing::StartsWith("tun"));
 }
 
 TEST_F(TuntapTest, CreatePersistentInterface) {
@@ -817,6 +834,65 @@ TEST_F(TuntapTest, WriteHangBug155928773) {
   // Return values do not matter in this test.
   connect(sock.get(), AsSockAddr(&remote), sizeof(remote));
   write(sock.get(), "hello", 5);
+}
+
+TEST_F(TuntapTest, TruncatedReadConsumesPacket) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
+  const auto tun = ASSERT_NO_ERRNO_AND_VALUE(OpenAndAttachTunTap(
+      kTunName, kTapIPAddr, false /* tap */, true /* no_pi */));
+  ASSERT_THAT(fcntl(tun.fd.get(), F_SETFL, O_NONBLOCK), SyscallSucceeds());
+  const auto sender =
+      ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP));
+  const sockaddr_in dest = {.sin_family = AF_INET,
+                            .sin_port = htons(42),
+                            .sin_addr = {.s_addr = kTapPeerIPAddr}};
+  struct {
+    iphdr ip;
+    udphdr udp;
+    char payload[6];
+  } packet = {};
+
+  auto check_packet = [&](const std::string& message, size_t prefix) {
+    ASSERT_THAT(sendto(sender.get(), message.data(), message.size(), 0,
+                       AsSockAddr(&dest), sizeof(dest)),
+                SyscallSucceedsWithValue(message.size()));
+    const size_t headers = sizeof(packet.ip) + sizeof(packet.udp);
+    const absl::Time deadline = Now(CLOCK_MONOTONIC) + absl::Seconds(5);
+    ssize_t n;
+    for (;;) {
+      const int timeout =
+          absl::ToInt64Milliseconds(deadline - Now(CLOCK_MONOTONIC));
+      ASSERT_GT(timeout, 0) << "Timed out waiting for " << message;
+      pollfd pfd = {tun.fd.get(), POLLIN, 0};
+      const int ready = poll(&pfd, 1, timeout);
+      if (ready < 0 && errno == EINTR) {
+        continue;
+      }
+      ASSERT_THAT(ready, SyscallSucceedsWithValue(1))
+          << "Waiting for " << message;
+      ASSERT_NE(pfd.revents & POLLIN, 0);
+      n = read(tun.fd.get(), &packet, headers + prefix);
+      if (n < 0 && (errno == EAGAIN || errno == EINTR)) {
+        continue;
+      }
+      ASSERT_THAT(n, SyscallSucceeds());
+      // The kernel may also send unsolicited IPv6 traffic on a new interface.
+      if (n == 0 || packet.ip.version != 6) {
+        break;
+      }
+    }
+    ASSERT_EQ(n, headers + prefix);
+    ASSERT_EQ(static_cast<int>(packet.ip.version), 4);
+    ASSERT_EQ(packet.ip.protocol, IPPROTO_UDP);
+    ASSERT_EQ(ntohs(packet.ip.tot_len), headers + message.size());
+    ASSERT_EQ(packet.udp.dest, dest.sin_port);
+    EXPECT_EQ(memcmp(packet.payload, message.data(), prefix), 0);
+  };
+
+  // Leave the last byte of the first datagram unread. The next read must
+  // start at the second datagram's IP header.
+  ASSERT_NO_FATAL_FAILURE(check_packet("first", 4));
+  ASSERT_NO_FATAL_FAILURE(check_packet("second", 6));
 }
 
 // Test that raw packet sockets do not need/include link headers when

@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"os"
 	"os/exec"
 	"strings"
@@ -49,10 +50,10 @@ import (
 )
 
 var (
-	testServerAddr4 = tcpip.AddrFrom4([4]byte{198, 51, 100, 1})
-	testClientAddr4 = tcpip.AddrFrom4([4]byte{198, 51, 100, 2})
-	testServerAddr6 = tcpip.AddrFrom16([16]byte{0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1})
-	testClientAddr6 = tcpip.AddrFrom16([16]byte{0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2})
+	testServerAddr4 = netip.AddrFrom4([4]byte{198, 51, 100, 1})
+	testClientAddr4 = netip.AddrFrom4([4]byte{198, 51, 100, 2})
+	testServerAddr6 = netip.AddrFrom16([16]byte{0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1})
+	testClientAddr6 = netip.AddrFrom16([16]byte{0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2})
 )
 
 type halfClosePipeConn struct {
@@ -225,7 +226,7 @@ func startUDPEchoServer(t *testing.T, wantReq, wantResp []byte) (targetAddr tcpi
 	return startUDPEchoServerOn(t, "udp", "127.0.0.1:0", testServerAddr4, wantReq, wantResp)
 }
 
-func startUDPEchoServerOn(t *testing.T, network, listenAddr string, targetIP tcpip.Address, wantReq, wantResp []byte) (targetAddr tcpip.FullAddress, serverErr <-chan error) {
+func startUDPEchoServerOn(t *testing.T, network, listenAddr string, targetIP netip.Addr, wantReq, wantResp []byte) (targetAddr tcpip.FullAddress, serverErr <-chan error) {
 	t.Helper()
 	pc, err := net.ListenPacket(network, listenAddr)
 	if err != nil {
@@ -293,11 +294,11 @@ func newTestClientStackWithOptions(t *testing.T, clientFD int, allowExternalLoop
 	for _, pa := range []tcpip.ProtocolAddress{
 		{
 			Protocol:          ipv4.ProtocolNumber,
-			AddressWithPrefix: tcpip.AddressWithPrefix{Address: testClientAddr4, PrefixLen: 24},
+			AddressWithPrefix: netip.PrefixFrom(testClientAddr4, 24),
 		},
 		{
 			Protocol:          ipv6.ProtocolNumber,
-			AddressWithPrefix: tcpip.AddressWithPrefix{Address: testClientAddr6, PrefixLen: 64},
+			AddressWithPrefix: netip.PrefixFrom(testClientAddr6, 64),
 		},
 	} {
 		if err := st.AddProtocolAddress(1, pa, stack.AddressProperties{}); err != nil {
@@ -410,6 +411,35 @@ func verifyUDPEchoRoundTripProto(t *testing.T, clientStack *stack.Stack, targetA
 	}
 }
 
+// TestRunProxyModeExitsWhenPeerClosedBeforeStart verifies that runProxyMode
+// exits cleanly when the sandbox end of the UDS is already closed at startup.
+func TestRunProxyModeExitsWhenPeerClosedBeforeStart(t *testing.T) {
+	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_SEQPACKET|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		t.Fatalf("unix.Socketpair() failed: %v", err)
+	}
+	_ = unix.Close(fds[1])
+
+	n := &Netgofer{
+		udsFD:          fds[0],
+		mtu:            DefaultMTU,
+		applyCaps:      false,
+		disableSeccomp: true,
+	}
+	proxyExit := make(chan subcommands.ExitStatus, 1)
+	go func() {
+		proxyExit <- n.runProxyMode(&config.Config{RXChecksumOffload: true})
+	}()
+	select {
+	case status := <-proxyExit:
+		if status != subcommands.ExitSuccess {
+			t.Errorf("runProxyMode() = %v, want %v", status, subcommands.ExitSuccess)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("runProxyMode() did not exit with the UDS peer already closed")
+	}
+}
+
 func TestRunProxyModeEndToEnd(t *testing.T) {
 	wantReq := []byte("ping from sandbox over UDS proxy")
 	wantResp := []byte("pong from host TCP server")
@@ -460,7 +490,7 @@ func TestRunProxyModeEndToEnd(t *testing.T) {
 }
 
 func TestRunProxyModeAllowLoopback(t *testing.T) {
-	loopbackDNSAddr := tcpip.AddrFrom4([4]byte{127, 0, 0, 11})
+	loopbackDNSAddr := netip.AddrFrom4([4]byte{127, 0, 0, 11})
 
 	t.Run("disallowed_by_default", func(t *testing.T) {
 		ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -550,6 +580,7 @@ func TestRunProxyModeAllowLoopback(t *testing.T) {
 func TestRunProxyModeWithSeccomp(t *testing.T) {
 	if os.Getenv("NETGOFER_SECCOMP_CHILD") == "1" {
 		log.SetLevel(log.Info)
+		beforeSeccompChild()
 		n := &Netgofer{
 			udsFD:          3,
 			mtu:            DefaultMTU,
@@ -785,7 +816,7 @@ func TestProxyRejectsDisallowedDestinations(t *testing.T) {
 	allowedUDPAddr, allowedUDPErr := startUDPEchoServer(t, wantAllowedUDPReq, wantAllowedUDPResp)
 	allowedAddrStr := net.JoinHostPort(allowedUDPAddr.Addr.String(), fmt.Sprintf("%d", allowedUDPAddr.Port))
 
-	localInterfaceAddr := tcpip.AddrFrom4([4]byte{198, 51, 100, 99})
+	localInterfaceAddr := netip.AddrFrom4([4]byte{198, 51, 100, 99})
 	ef, err := egressfilter.New(egressfilter.Options{
 		LocalAddrs: []net.IP{net.IPv4(198, 51, 100, 99)},
 	})
@@ -814,19 +845,19 @@ func TestProxyRejectsDisallowedDestinations(t *testing.T) {
 	cases := []struct {
 		name     string
 		netProto tcpip.NetworkProtocolNumber
-		addr     tcpip.Address
+		addr     netip.Addr
 		udpPort  uint16
 	}{
 		{
 			name:     "ipv4_current_network_subnet",
 			netProto: ipv4.ProtocolNumber,
-			addr:     tcpip.AddrFrom4([4]byte{0, 0, 0, 1}),
+			addr:     netip.AddrFrom4([4]byte{0, 0, 0, 1}),
 			udpPort:  udpPort4,
 		},
 		{
 			name:     "ipv4_link_local_unicast",
 			netProto: ipv4.ProtocolNumber,
-			addr:     tcpip.AddrFrom4([4]byte{169, 254, 169, 254}),
+			addr:     netip.AddrFrom4([4]byte{169, 254, 169, 254}),
 			udpPort:  udpPort4,
 		},
 		{
@@ -838,7 +869,7 @@ func TestProxyRejectsDisallowedDestinations(t *testing.T) {
 		{
 			name:     "ipv6_link_local_unicast",
 			netProto: ipv6.ProtocolNumber,
-			addr:     tcpip.AddrFrom16([16]byte{0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}),
+			addr:     netip.AddrFrom16([16]byte{0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}),
 			udpPort:  udpPort6,
 		},
 	}
@@ -1021,111 +1052,77 @@ func TestProxyLimitsUDPConnections(t *testing.T) {
 	}
 }
 
-type closeNotifyingConn struct {
-	net.Conn
-	closeOnce sync.Once
-	closed    chan struct{}
-}
-
-func (c *closeNotifyingConn) Close() error {
-	c.closeOnce.Do(func() { close(c.closed) })
-	return c.Conn.Close()
-}
-
 func TestProxyUDPIdleTimeout(t *testing.T) {
-	udpPC, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	host, err := net.ListenPacket("udp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("net.ListenPacket() failed: %v", err)
 	}
-	defer udpPC.Close()
-	go func() {
-		buf := make([]byte, 2048)
-		for {
-			nr, peer, err := udpPC.ReadFrom(buf)
-			if err != nil {
-				return
-			}
-			if _, err := udpPC.WriteTo(buf[:nr], peer); err != nil {
-				return
-			}
-		}
-	}()
+	defer host.Close()
 
-	closedChs := make(chan chan struct{}, 8)
-	trackingDial := func(ctx context.Context, network, addr string) (net.Conn, error) {
-		conn, err := dialLoopback(ctx, network, addr)
-		if err != nil {
-			return nil, err
-		}
-		if strings.HasPrefix(network, "udp") {
-			ch := make(chan struct{})
-			closedChs <- ch
-			return &closeNotifyingConn{Conn: conn, closed: ch}, nil
-		}
-		return conn, nil
-	}
-
-	clientStack := startInProcessProxy(t, &Netgofer{
+	dialed := make(chan net.Conn, 1)
+	n := Netgofer{
 		maxActiveConns: 1,
 		udpIdleTimeout: 150 * time.Millisecond,
-		dialContext:    trackingDial,
-	})
-
-	udpTarget := tcpip.FullAddress{
+		dialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			conn, err := dialLoopback(ctx, network, addr)
+			if err != nil {
+				return nil, err
+			}
+			dialed <- conn
+			return conn, nil
+		},
+	}
+	clientStack := startInProcessProxy(t, &n)
+	target := tcpip.FullAddress{
 		NIC:  1,
 		Addr: testServerAddr4,
-		Port: uint16(udpPC.LocalAddr().(*net.UDPAddr).Port),
+		Port: uint16(host.LocalAddr().(*net.UDPAddr).Port),
 	}
-
-	conn1, err := gonet.DialUDP(clientStack, nil, &udpTarget, ipv4.ProtocolNumber)
-	if err != nil {
-		t.Fatalf("first gonet.DialUDP() failed: %v", err)
+	deadline := time.Now().Add(10 * n.udpIdleTimeout)
+	if err := host.SetDeadline(deadline); err != nil {
+		t.Fatalf("host.SetDeadline() failed: %v", err)
 	}
-	defer conn1.Close()
-	if err := conn1.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
-		t.Fatalf("conn1.SetDeadline() failed: %v", err)
-	}
-	if _, err := conn1.Write([]byte("idle-timeout-1")); err != nil {
-		t.Fatalf("conn1.Write() failed: %v", err)
-	}
-	buf := make([]byte, 256)
-	nr, err := conn1.Read(buf)
-	if err != nil || string(buf[:nr]) != "idle-timeout-1" {
-		t.Fatalf("conn1.Read() = %q, %v; want %q", buf[:nr], err, "idle-timeout-1")
-	}
-
-	var closed1 chan struct{}
-	select {
-	case closed1 = <-closedChs:
-	case <-time.After(5 * time.Second):
-		t.Fatal("timed out waiting for first UDP outbound dial")
-	}
-
-	// Leave conn1 open on the client; the proxy must close hostConn and release
-	// the maxActiveConns=1 slot after udpIdleTimeout.
-	select {
-	case <-closed1:
-	case <-time.After(5 * time.Second):
-		t.Fatal("host UDP connection did not close after udpIdleTimeout")
-	}
-
-	conn2, err := gonet.DialUDP(clientStack, nil, &udpTarget, ipv4.ProtocolNumber)
-	if err != nil {
-		t.Fatalf("second gonet.DialUDP() failed: %v", err)
-	}
-	defer conn2.Close()
-	for i := 0; i < 40; i++ {
-		_ = conn2.SetDeadline(time.Now().Add(50 * time.Millisecond))
-		if _, err := conn2.Write([]byte("idle-timeout-2")); err != nil {
-			t.Fatalf("conn2.Write() failed: %v", err)
+	const (
+		firstPayload  = "idle-timeout-1"
+		secondPayload = "idle-timeout-2"
+	)
+	buf := make([]byte, max(len(firstPayload), len(secondPayload))+1)
+	echo := func(payload string) net.Conn {
+		t.Helper()
+		conn, err := gonet.DialUDP(clientStack, nil, &target, ipv4.ProtocolNumber)
+		if err != nil {
+			t.Fatalf("gonet.DialUDP() failed: %v", err)
 		}
-		nr, err := conn2.Read(buf)
-		if err == nil && string(buf[:nr]) == "idle-timeout-2" {
-			return
+		t.Cleanup(func() { conn.Close() })
+		if err := conn.SetDeadline(deadline); err != nil {
+			t.Fatalf("conn.SetDeadline() failed: %v", err)
 		}
-		time.Sleep(25 * time.Millisecond)
+		if _, err := conn.Write([]byte(payload)); err != nil {
+			t.Fatalf("Write(%q) failed: %v", payload, err)
+		}
+		if nr, peer, err := host.ReadFrom(buf); err != nil {
+			t.Fatalf("host.ReadFrom() failed: %v", err)
+		} else if _, err := host.WriteTo(buf[:nr], peer); err != nil {
+			t.Fatalf("host.WriteTo() failed: %v", err)
+		}
+		if nr, err := conn.Read(buf); err != nil || string(buf[:nr]) != payload {
+			t.Fatalf("Read() = %q, %v; want %q", buf[:nr], err, payload)
+		}
+		return <-dialed
 	}
-	t.Fatal("second UDP flow failed to acquire activeConns slot after udpIdleTimeout")
+
+	// Keep the first client open while its idle flow returns the only slot.
+	firstHost := echo(firstPayload)
+	select {
+	case n.activeConns <- struct{}{}:
+		<-n.activeConns
+	case <-time.After(time.Until(deadline)):
+		t.Fatal("idle UDP flow did not release its slot")
+	}
+	if _, err := firstHost.Write(nil); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("write to idle flow's host socket: got %v, want %v", err, net.ErrClosed)
+	}
+	echo(secondPayload)
 }
 
 func getSocketBroadcastOption(t *testing.T, conn net.Conn) int {

@@ -676,8 +676,10 @@ type Task struct {
 	// futexWaiter is exclusive to the task goroutine.
 	futexWaiter *futex.Waiter `state:"nosave"`
 
-	// robustList is a pointer to the head of the tasks's robust futex
+	// robustList is a pointer to the head of the task's robust futex
 	// list.
+	//
+	// +checklocks:mu
 	robustList hostarch.Addr
 
 	// startTime is the real time at which the task started. It is set when
@@ -771,9 +773,6 @@ var (
 // afterLoad is invoked by stateify.
 func (t *Task) afterLoad(gocontext.Context) {
 	t.updateInfoLocked()
-	if ts := t.seccomp.Load(); ts != nil {
-		ts.populateCache(t)
-	}
 	t.interruptChan = make(chan struct{}, 1)
 	t.setGostate(TaskGoroutineNonexistent)
 	if t.stop != nil {

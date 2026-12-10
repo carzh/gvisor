@@ -237,8 +237,16 @@ func (fs *filesystem) lookupLocked(ctx context.Context, parent *dentry, name str
 			Root:  childVD,
 			Start: childVD,
 		}
+		// Request STATX_INO on lower layers too because merged directories use
+		// the bottommost directory layer's (dev, ino) to key fs.dirInoCache.
+		// The link count of the topmost lower file decides
+		// child.landlockLinked. Not all layers report it.
+		statMask := mask | linux.STATX_INO
+		if topLookupLayer == lookupLayerNone && !isUpper && fs.opts.UpperRoot.Ok() {
+			statMask |= linux.STATX_NLINK
+		}
 		stat, err := vfsObj.StatAt(ctx, fs.creds, childPop, &vfs.StatOptions{
-			Mask: mask,
+			Mask: statMask,
 		})
 		if err != nil {
 			lookupErr = err
@@ -264,6 +272,10 @@ func (fs *filesystem) lookupLocked(ctx context.Context, parent *dentry, name str
 			// non-directory file are ignored. (This file must be a directory
 			// on previous layers, since lower layers aren't searched for
 			// non-directory files.)
+			return false
+		}
+		if stat.Mask&linux.STATX_INO == 0 {
+			lookupErr = linuxerr.EREMOTE
 			return false
 		}
 
@@ -302,6 +314,7 @@ func (fs *filesystem) lookupLocked(ctx context.Context, parent *dentry, name str
 			child.devMajor = atomicbitops.FromUint32(stat.DevMajor)
 			child.devMinor = atomicbitops.FromUint32(stat.DevMinor)
 			child.ino = atomicbitops.FromUint64(stat.Ino)
+			child.landlockLinked = statMask&linux.STATX_NLINK != 0 && !isDir && stat.Mask&linux.STATX_NLINK != 0 && stat.Nlink > 1
 		}
 
 		// For non-directory files, only the topmost layer that contains a file
@@ -508,12 +521,14 @@ const (
 )
 
 // doCreateAt checks that creating a file at rp is permitted, then invokes
-// create to do so.
+// create to do so. The checks end with checkLandlock(parent), which makes the
+// last checks of the creation, such as its Landlock check, before the parent
+// directory is copied up.
 //
 // Preconditions:
 //   - !rp.Done().
 //   - For the final path component in rp, !rp.ShouldFollowSymlink().
-func (fs *filesystem) doCreateAt(ctx context.Context, rp *vfs.ResolvingPath, ct createType, create func(parent *dentry, name string, haveUpperWhiteout bool, ds **[]*dentry) error) error {
+func (fs *filesystem) doCreateAt(ctx context.Context, rp *vfs.ResolvingPath, ct createType, checkLandlock func(parent *dentry) error, create func(parent *dentry, name string, haveUpperWhiteout bool, ds **[]*dentry) error) error {
 	var ds *[]*dentry
 	fs.renameMu.NestedRLock(fs.renameLockIndex())
 	defer fs.renameMuRUnlockAndCheckDrop(ctx, &ds)
@@ -563,6 +578,9 @@ func (fs *filesystem) doCreateAt(ctx context.Context, rp *vfs.ResolvingPath, ct 
 	}
 	defer mnt.EndWrite()
 	if err := parent.checkPermissions(rp.Credentials(), vfs.MayWrite|vfs.MayExec); err != nil {
+		return err
+	}
+	if err := checkLandlock(parent); err != nil {
 		return err
 	}
 	// Ensure that the parent directory is copied-up so that we can create the
@@ -688,7 +706,21 @@ func (fs *filesystem) GetParentDentryAt(ctx context.Context, rp *vfs.ResolvingPa
 
 // LinkAt implements vfs.FilesystemImpl.LinkAt.
 func (fs *filesystem) LinkAt(ctx context.Context, rp *vfs.ResolvingPath, vd vfs.VirtualDentry) error {
-	return fs.doCreateAt(ctx, rp, createNonDirectory, func(parent *dentry, childName string, haveUpperWhiteout bool, ds **[]*dentry) error {
+	return fs.doCreateAt(ctx, rp, createNonDirectory, func(parent *dentry) error {
+		// Paths on different mounts fail with EXDEV below, without these
+		// checks.
+		if rp.Mount() != vd.Mount() {
+			return nil
+		}
+		old := vd.Dentry().Impl().(*dentry)
+		// Make the protected-hard-link check on the overlay file with the
+		// caller's credentials, before anything is copied up.
+		mode := linux.FileMode(old.mode.Load())
+		if err := vfs.MayLink(rp.Credentials(), mode, old.accessACL.Load(), auth.KUID(old.uid.Load()), auth.KGID(old.gid.Load())); err != nil {
+			return err
+		}
+		return rp.CheckLandlockLink(ctx, &parent.vfsd, mode, old.parent.Load() == parent)
+	}, func(parent *dentry, childName string, haveUpperWhiteout bool, ds **[]*dentry) error {
 		if rp.Mount() != vd.Mount() {
 			return linuxerr.EXDEV
 		}
@@ -731,7 +763,9 @@ func (fs *filesystem) MkdirAt(ctx context.Context, rp *vfs.ResolvingPath, opts v
 	if opts.ForSyntheticMountpoint {
 		ct = createSyntheticMountpoint
 	}
-	return fs.doCreateAt(ctx, rp, ct, func(parent *dentry, childName string, haveUpperWhiteout bool, ds **[]*dentry) error {
+	return fs.doCreateAt(ctx, rp, ct, func(parent *dentry) error {
+		return rp.CheckLandlockCreate(ctx, &parent.vfsd, linux.ModeDirectory)
+	}, func(parent *dentry, childName string, haveUpperWhiteout bool, ds **[]*dentry) error {
 		vfsObj := fs.vfsfs.VirtualFilesystem()
 		pop := vfs.PathOperation{
 			Root:  parent.upperVD,
@@ -790,7 +824,9 @@ func (fs *filesystem) MkdirAt(ctx context.Context, rp *vfs.ResolvingPath, opts v
 
 // MknodAt implements vfs.FilesystemImpl.MknodAt.
 func (fs *filesystem) MknodAt(ctx context.Context, rp *vfs.ResolvingPath, opts vfs.MknodOptions) error {
-	return fs.doCreateAt(ctx, rp, createNonDirectory, func(parent *dentry, childName string, haveUpperWhiteout bool, ds **[]*dentry) error {
+	return fs.doCreateAt(ctx, rp, createNonDirectory, func(parent *dentry) error {
+		return rp.CheckLandlockMknod(ctx, &parent.vfsd, &opts)
+	}, func(parent *dentry, childName string, haveUpperWhiteout bool, ds **[]*dentry) error {
 		// Disallow attempts to create whiteouts.
 		if opts.Mode&linux.S_IFMT == linux.S_IFCHR && opts.DevMajor == 0 && opts.DevMinor == 0 {
 			return linuxerr.EPERM
@@ -924,13 +960,14 @@ func (d *dentry) ensureOpenableLocked(ctx context.Context, rp *vfs.ResolvingPath
 	if err := d.checkPermissions(rp.Credentials(), ats); err != nil {
 		return err
 	}
+	// CheckOpenExistingFile rejects writes to a file that is currently being
+	// executed. This must happen before copy-up, since copying up would
+	// otherwise create a fresh upper file with a zero write count and silently
+	// bypass the check.
+	if err := rp.CheckOpenExistingFile(ctx, &d.vfsd, linux.FileMode(d.mode.Load()), true /* copiesUpForWrite */, opts); err != nil {
+		return err
+	}
 	if d.isDir() {
-		if ats.MayWrite() {
-			return linuxerr.EISDIR
-		}
-		if opts.Flags&linux.O_CREAT != 0 {
-			return linuxerr.EISDIR
-		}
 		if opts.Flags&linux.O_DIRECT != 0 {
 			return linuxerr.EINVAL
 		}
@@ -939,13 +976,6 @@ func (d *dentry) ensureOpenableLocked(ctx context.Context, rp *vfs.ResolvingPath
 
 	if !ats.MayWrite() {
 		return nil
-	}
-	// Reject writes to a file that is currently being executed, as Linux does
-	// in fs/namei.c:may_open() and fs/open.c:handle_truncate(). This must
-	// happen before copy-up, since copying up would otherwise create a fresh
-	// upper file with a zero write count and silently bypass the check.
-	if err := d.writeCount.CheckWrite(); err != nil {
-		return err
 	}
 	// copyMu may not be held, so read the atomic copied-up flag rather than upperVD.
 	if !d.isCopiedUp() && !d.canBeCopiedUp() {
@@ -972,9 +1002,14 @@ func (d *dentry) openCopiedUp(ctx context.Context, rp *vfs.ResolvingPath, opts *
 	mnt := rp.Mount()
 
 	// Directory FDs open FDs from each layer when directory entries are read,
-	// so they don't require opening an FD from d.topLayer() up front.
+	// so they don't require opening an FD from d.topLayer() up front. The
+	// open still needs LANDLOCK_ACCESS_FS_READ_DIR on the topmost layer
+	// directory, whatever its flags.
 	ftype := d.mode.Load() & linux.S_IFMT
 	if ftype == linux.S_IFDIR {
+		if err := d.fs.checkLayerAccess(ctx, d.topLayer(), linux.LANDLOCK_ACCESS_FS_READ_DIR); err != nil {
+			return nil, err
+		}
 		fd := &directoryFD{}
 		fd.LockFD.Init(&d.locks)
 		if err := fd.vfsfd.Init(fd, opts.Flags, rp.Credentials(), mnt, &d.vfsd, &vfs.FileDescriptionOptions{
@@ -986,6 +1021,11 @@ func (d *dentry) openCopiedUp(ctx context.Context, rp *vfs.ResolvingPath, opts *
 	}
 
 	layerVD, isUpper := d.topLayerInfo()
+	if ftype == linux.S_IFREG {
+		if err := d.fs.checkLayerOpen(ctx, layerVD, opts); err != nil {
+			return nil, err
+		}
+	}
 	layerFD, err := rp.VirtualFilesystem().OpenAt(ctx, d.fs.creds, &vfs.PathOperation{
 		Root:  layerVD,
 		Start: layerVD,
@@ -1027,6 +1067,9 @@ func (fs *filesystem) createAndOpenLocked(ctx context.Context, rp *vfs.Resolving
 		return nil, err
 	}
 	defer mnt.EndWrite()
+	if err := rp.CheckLandlockCreateOpen(ctx, &parent.vfsd, opts); err != nil {
+		return nil, err
+	}
 
 	if err := parent.copyUpLocked(ctx); err != nil {
 		return nil, err
@@ -1074,6 +1117,14 @@ func (fs *filesystem) createAndOpenLocked(ctx context.Context, rp *vfs.Resolving
 	// cleanup (the file was created successfully even if we can no longer open
 	// it for some reason).
 	parent.dirents = nil
+	// Like any layer open, the open of the new upper file needs the rights
+	// that fs's creator's domain grants. A denied open leaves the new file in
+	// place, so watchers are still told about it.
+	if err := fs.checkLayerOpen(ctx, upperFD.VirtualDentry(), opts); err != nil {
+		upperFD.DecRef(ctx)
+		parent.watches.Notify(withDropList(ctx, ds), childName, linux.IN_CREATE, 0 /* cookie */, vfs.PathEvent, false /* unlinked */)
+		return nil, err
+	}
 	upperFlags := upperFD.StatusFlags()
 	fd := &regularFileFD{
 		copiedUp:    true,
@@ -1126,11 +1177,8 @@ func (fs *filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 		return err
 	}
 
-	if opts.Flags&^(linux.RENAME_NOREPLACE|linux.RENAME_EXCHANGE) != 0 {
-		return linuxerr.EINVAL
-	}
-	if opts.Flags&(linux.RENAME_NOREPLACE|linux.RENAME_EXCHANGE) == linux.RENAME_NOREPLACE|linux.RENAME_EXCHANGE {
-		return linuxerr.EINVAL
+	if err := vfs.CheckRenameFlags(opts.Flags); err != nil {
+		return err
 	}
 	exchange := opts.Flags&linux.RENAME_EXCHANGE != 0
 
@@ -1161,6 +1209,14 @@ func (fs *filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 	if err := oldParent.checkPermissions(creds, vfs.MayWrite|vfs.MayExec); err != nil {
 		return err
 	}
+	if oldParent != newParent {
+		// Check search permission before either name is looked up, so that a
+		// rename into a directory that the caller cannot search reveals
+		// nothing about the names in it.
+		if err := newParent.checkPermissions(creds, vfs.MayExec); err != nil {
+			return err
+		}
+	}
 	// We need a dentry representing the renamed file since, if it's a
 	// directory, we need to check for write permission on it.
 	oldDirIdx := oldParent.dirLockIndex(dirLockD1)
@@ -1170,17 +1226,9 @@ func (fs *filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 	if err != nil {
 		return err
 	}
-	if err := oldParent.mayDelete(creds, renamed); err != nil {
-		return err
-	}
 	if renamed.isDir() {
 		if renamed == newParent || genericIsAncestorDentry(fs, renamed, newParent) {
 			return linuxerr.EINVAL
-		}
-		if oldParent != newParent {
-			if err := renamed.checkPermissions(creds, vfs.MayWrite); err != nil {
-				return err
-			}
 		}
 	} else {
 		if !exchange && (opts.MustBeDir || rp.MustBeDir()) {
@@ -1189,9 +1237,6 @@ func (fs *filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 	}
 
 	if oldParent != newParent {
-		if err := newParent.checkPermissions(creds, vfs.MayWrite|vfs.MayExec); err != nil {
-			return err
-		}
 		newDirIdx := newParent.dirLockIndex(dirLockD1New)
 		newParent.dirMu.NestedLock(newDirIdx)
 		defer newParent.dirMu.NestedUnlock(newDirIdx)
@@ -1209,27 +1254,62 @@ func (fs *filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 	if err != nil && !linuxerr.Equals(linuxerr.ENOENT, err) {
 		return err
 	}
+	if replaced != nil && opts.Flags&linux.RENAME_NOREPLACE != 0 {
+		return linuxerr.EEXIST
+	}
+	if replaced == nil && exchange {
+		// RENAME_EXCHANGE requires that the target file exist.
+		return linuxerr.ENOENT
+	}
+	var replacedType linux.FileMode
 	if replaced != nil {
-		if opts.Flags&linux.RENAME_NOREPLACE != 0 {
-			return linuxerr.EEXIST
-		}
-		if err := newParent.mayDelete(creds, replaced); err != nil {
-			return err
-		}
-		replacedVFSD = &replaced.vfsd
-		if exchange {
-			// The exchanged files may differ in type, and a directory being
-			// exchanged may be non-empty; but exchanging a file with an
-			// ancestor directory would disconnect the latter from the tree.
-			if genericIsAncestorDentry(fs, replaced, renamed) {
+		// Exchanging a file with an ancestor directory would disconnect the
+		// latter from the tree, and replacing an ancestor directory would
+		// replace a directory that is not empty.
+		if genericIsAncestorDentry(fs, replaced, renamed) {
+			if exchange {
 				return linuxerr.EINVAL
 			}
+			return linuxerr.ENOTEMPTY
+		}
+		if exchange {
+			// The exchanged files may differ in type, but a trailing slash
+			// on either name requires a directory on that side.
 			if rp.MustBeDir() && !replaced.isDir() {
 				return linuxerr.ENOTDIR
 			}
 			if opts.MustBeDir && !renamed.isDir() {
 				return linuxerr.ENOTDIR
 			}
+		}
+		replacedType = linux.FileMode(replaced.mode.Load())
+	}
+	if err := rp.CheckLandlockRename(ctx, &oldParent.vfsd, &newParent.vfsd, linux.FileMode(renamed.mode.Load()), replacedType, opts.Flags); err != nil {
+		return err
+	}
+	if opts.Flags&linux.RENAME_WHITEOUT != 0 {
+		return linuxerr.EINVAL
+	}
+	if err := oldParent.mayDelete(creds, renamed); err != nil {
+		return err
+	}
+	if oldParent != newParent {
+		if renamed.isDir() {
+			// Writability is needed to change renamed's "..".
+			if err := renamed.checkPermissions(creds, vfs.MayWrite); err != nil {
+				return err
+			}
+		}
+		if err := newParent.checkPermissions(creds, vfs.MayWrite|vfs.MayExec); err != nil {
+			return err
+		}
+	}
+	if replaced != nil {
+		if err := newParent.mayDelete(creds, replaced); err != nil {
+			return err
+		}
+		replacedVFSD = &replaced.vfsd
+		if exchange {
 			if oldParent != newParent && replaced.isDir() {
 				// Writability is needed to change replaced's "..".
 				if err := replaced.checkPermissions(creds, vfs.MayWrite); err != nil {
@@ -1240,28 +1320,49 @@ func (fs *filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 			if !renamed.isDir() {
 				return linuxerr.EISDIR
 			}
-			if genericIsAncestorDentry(fs, replaced, renamed) {
-				return linuxerr.ENOTEMPTY
-			}
-			replacedDirIdx := replaced.dirLockIndex(dirLockD1Replaced)
-			replaced.dirMu.NestedLock(replacedDirIdx)
-			defer replaced.dirMu.NestedUnlock(replacedDirIdx)
-			whiteouts, err = replaced.collectWhiteoutsForRmdirLocked(ctx)
-			if err != nil {
-				return err
-			}
+			// replaced must also be empty, which is checked below.
 		} else {
 			if rp.MustBeDir() || renamed.isDir() {
 				return linuxerr.ENOTDIR
 			}
 		}
-	} else if exchange {
-		// RENAME_EXCHANGE requires that the target file exist.
-		return linuxerr.ENOENT
 	}
 
 	if oldParent == newParent && oldName == newName {
 		return nil
+	}
+	vfsObj := rp.VirtualFilesystem()
+	mntns := vfs.MountNamespaceFromContext(ctx)
+	defer mntns.DecRef(ctx)
+
+	// Check for errors in the same order as Linux's
+	// fs/overlayfs/dir.c:ovl_rename_start() and ovl_rename_upper(), and before
+	// copying up any descendants.
+	var earlyErr error
+	if !fs.canMove(renamed) || (exchange && !fs.canMove(replaced)) {
+		earlyErr = linuxerr.EXDEV
+	} else if !exchange && replaced != nil && replaced.isDir() {
+		// replaced must be empty, apart from whiteouts.
+		replacedDirIdx := replaced.dirLockIndex(dirLockD1Replaced)
+		replaced.dirMu.NestedLock(replacedDirIdx)
+		defer replaced.dirMu.NestedUnlock(replacedDirIdx)
+		whiteouts, earlyErr = replaced.collectWhiteoutsForRmdirLocked(ctx)
+	}
+	// Fail if a moved directory can't be marked opaque. This comes after
+	// the emptiness check, similar to Linux's ovl_rename_upper().
+	if earlyErr == nil && (!fs.canMoveInto(renamed, newParent) || (exchange && !fs.canMoveInto(replaced, oldParent))) {
+		earlyErr = linuxerr.EXDEV
+	}
+	if earlyErr != nil {
+		// Return EBUSY for a mount point before any of these errors, similar
+		// to Linux's vfs_rename(). PrepareRenameDentry() below checks again
+		// for the rename itself.
+		handle, err := vfsObj.PrepareRenameDentry(mntns, &renamed.vfsd, replacedVFSD)
+		if err != nil {
+			return err
+		}
+		vfsObj.AbortRenameDentry(&handle, &renamed.vfsd, replacedVFSD)
+		return earlyErr
 	}
 
 	// renamed and oldParent need to be copied-up before they're renamed on the
@@ -1304,9 +1405,6 @@ func (fs *filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 		defer replaced.copyMu.RUnlock()
 	}
 
-	vfsObj := rp.VirtualFilesystem()
-	mntns := vfs.MountNamespaceFromContext(ctx)
-	defer mntns.DecRef(ctx)
 	handle, err := vfsObj.PrepareRenameDentry(mntns, &renamed.vfsd, replacedVFSD)
 	if err != nil {
 		return err
@@ -1336,6 +1434,31 @@ func (fs *filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 			}
 		}
 	}
+	oldpop := vfs.PathOperation{
+		Root:  oldParent.upperVD,
+		Start: oldParent.upperVD,
+		Path:  fspath.Parse(oldName),
+	}
+	// Set the opaque xattr on a pure upper directory before the rename,
+	// as Linux does in fs/overlayfs/dir.c:ovl_rename_upper(). Merge
+	// directories are handled after the rename below, since setting this on
+	// the source before RenameAt would leave it opaque if RenameAt fails.
+	if renamed.isDir() && len(renamed.lowerVDs) == 0 && len(newParent.lowerVDs) > 0 {
+		if err := fs.checkSetOpaque(ctx, vfsObj, &oldpop); err != nil {
+			vfsObj.AbortRenameDentry(&handle, &renamed.vfsd, replacedVFSD)
+			return err
+		}
+	}
+	// With RENAME_EXCHANGE, replaced moves into oldParent, so the same applies
+	// to it. If this fails, renamed is left opaque, which is harmless since
+	// it's pure upper. Linux does the same.
+	if exchange && replaced.isDir() && len(replaced.lowerVDs) == 0 && len(oldParent.lowerVDs) > 0 {
+		if err := fs.checkSetOpaque(ctx, vfsObj, &newpop); err != nil {
+			vfsObj.AbortRenameDentry(&handle, &renamed.vfsd, replacedVFSD)
+			return err
+		}
+	}
+
 	if !exchange && renamed.isDir() {
 		if replacedLayer == lookupLayerUpper {
 			// Remove whiteouts from the directory being replaced.
@@ -1373,11 +1496,6 @@ func (fs *filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 	// RENAME_WHITEOUT, this isn't atomic with respect to other users of the
 	// upper filesystem, but this is already the case for virtually all other
 	// overlay filesystem operations too.
-	oldpop := vfs.PathOperation{
-		Root:  oldParent.upperVD,
-		Start: oldParent.upperVD,
-		Path:  fspath.Parse(oldName),
-	}
 	// Caller permissions were checked above. Like Linux's ovl_rename(), use
 	// fs.creds here so hidden upper objects (e.g. whiteouts) aren't checked.
 	if err := vfsObj.RenameAt(ctx, fs.creds, &oldpop, &newpop, &opts); err != nil {
@@ -1401,9 +1519,11 @@ func (fs *filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 		newParent.dirents = nil
 		vfsObj.CommitRenameExchangeDentry(&handle, &renamed.vfsd, replacedVFSD)
 
-		// An exchanged directory's contents can no longer be merged with
-		// lower layer directories at its new location.
-		if renamed.isDir() {
+		// gVisor does not support redirect_dir, so merge directories must be
+		// made opaque after they are moved to prevent lower layers from being
+		// merged into the destination. RenameAt has already succeeded, so a
+		// failure here is an unrecoverable overlay inconsistency.
+		if renamed.isDir() && len(renamed.lowerVDs) > 0 && len(newParent.lowerVDs) > 0 {
 			if err := vfsObj.SetXattrAt(ctx, fs.creds, &newpop, &vfs.SetXattrOptions{
 				Name:  fs.xattrOpaque,
 				Value: "y",
@@ -1411,7 +1531,7 @@ func (fs *filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 				panic(fmt.Sprintf("unrecoverable overlayfs inconsistency: failed to make exchanged directory opaque: %v", err))
 			}
 		}
-		if replaced.isDir() {
+		if replaced.isDir() && len(replaced.lowerVDs) > 0 && len(oldParent.lowerVDs) > 0 {
 			if err := vfsObj.SetXattrAt(ctx, fs.creds, &oldpop, &vfs.SetXattrOptions{
 				Name:  fs.xattrOpaque,
 				Value: "y",
@@ -1463,7 +1583,8 @@ func (fs *filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 			panic(fmt.Sprintf("unrecoverable overlayfs inconsistency: failed to create whiteout at origin after RenameAt: %v", err))
 		}
 	}
-	if renamed.isDir() {
+	// As with RENAME_EXCHANGE above, make a renamed merge directory opaque.
+	if renamed.isDir() && len(renamed.lowerVDs) > 0 && len(newParent.lowerVDs) > 0 {
 		if err := vfsObj.SetXattrAt(ctx, fs.creds, &newpop, &vfs.SetXattrOptions{
 			Name:  fs.xattrOpaque,
 			Value: "y",
@@ -1515,22 +1636,26 @@ func (fs *filesystem) RmdirAt(ctx context.Context, rp *vfs.ResolvingPath) error 
 	parent.dirMu.NestedLock(parentDirIdx)
 	defer parent.dirMu.NestedUnlock(parentDirIdx)
 
-	// Ensure that parent is copied-up before potentially holding child.copyMu
-	// below.
-	if err := parent.copyUpLocked(ctx); err != nil {
-		return err
-	}
-
 	// We need a dentry representing the child directory being removed in order
-	// to verify that it's empty.
+	// to verify that it's empty. Look it up before copying the parent up, so
+	// that a failed removal does not copy it up.
 	child, _, err := fs.getChildLocked(ctx, parent, name, &ds)
 	if err != nil {
+		return err
+	}
+	if err := rp.CheckLandlock(ctx, &parent.vfsd, linux.LANDLOCK_ACCESS_FS_REMOVE_DIR); err != nil {
+		return err
+	}
+	if err := parent.mayDelete(rp.Credentials(), child); err != nil {
 		return err
 	}
 	if !child.isDir() {
 		return linuxerr.ENOTDIR
 	}
-	if err := parent.mayDelete(rp.Credentials(), child); err != nil {
+
+	// Ensure that parent is copied-up before potentially holding child.copyMu
+	// below.
+	if err := parent.copyUpLocked(ctx); err != nil {
 		return err
 	}
 	childDirIdx := child.dirLockIndex(dirLockD1Child)
@@ -1776,7 +1901,9 @@ func (fs *filesystem) StatFSAt(ctx context.Context, rp *vfs.ResolvingPath) (linu
 
 // SymlinkAt implements vfs.FilesystemImpl.SymlinkAt.
 func (fs *filesystem) SymlinkAt(ctx context.Context, rp *vfs.ResolvingPath, target string) error {
-	return fs.doCreateAt(ctx, rp, createNonDirectory, func(parent *dentry, childName string, haveUpperWhiteout bool, ds **[]*dentry) error {
+	return fs.doCreateAt(ctx, rp, createNonDirectory, func(parent *dentry) error {
+		return rp.CheckLandlockCreate(ctx, &parent.vfsd, linux.ModeSymlink)
+	}, func(parent *dentry, childName string, haveUpperWhiteout bool, ds **[]*dentry) error {
 		vfsObj := fs.vfsfs.VirtualFilesystem()
 		pop := vfs.PathOperation{
 			Root:  parent.upperVD,
@@ -1850,22 +1977,26 @@ func (fs *filesystem) UnlinkAt(ctx context.Context, rp *vfs.ResolvingPath) error
 		return linuxerr.ENOTDIR
 	}
 
-	// Ensure that parent is copied-up before potentially holding child.copyMu
-	// below.
-	if err := parent.copyUpLocked(ctx); err != nil {
-		return err
-	}
-
 	// We need a dentry representing the child being removed in order to verify
-	// that it's not a directory.
+	// that it's not a directory. Look it up before copying the parent up, so
+	// that a failed removal does not copy it up.
 	child, _, err := fs.getChildLocked(ctx, parent, name, &ds)
 	if err != nil {
+		return err
+	}
+	if err := rp.CheckLandlock(ctx, &parent.vfsd, linux.LANDLOCK_ACCESS_FS_REMOVE_FILE); err != nil {
+		return err
+	}
+	if err := parent.mayDelete(rp.Credentials(), child); err != nil {
 		return err
 	}
 	if child.isDir() {
 		return linuxerr.EISDIR
 	}
-	if err := parent.mayDelete(rp.Credentials(), child); err != nil {
+
+	// Ensure that parent is copied-up before potentially holding child.copyMu
+	// below.
+	if err := parent.copyUpLocked(ctx); err != nil {
 		return err
 	}
 	// Hold child.copyMu to prevent it from being copied-up during
@@ -1940,24 +2071,30 @@ func (fs *filesystem) ListXattrAt(ctx context.Context, rp *vfs.ResolvingPath, si
 		return nil, err
 	}
 
-	return fs.listXattr(ctx, d, size)
+	return fs.listXattr(ctx, d, rp.Credentials())
 }
 
-func (fs *filesystem) listXattr(ctx context.Context, d *dentry, size uint64) ([]string, error) {
+func (fs *filesystem) listXattr(ctx context.Context, d *dentry, creds *auth.Credentials) ([]string, error) {
 	vfsObj := d.fs.vfsfs.VirtualFilesystem()
 	top := d.topLayer()
-	names, err := vfsObj.ListXattrAt(ctx, fs.creds, &vfs.PathOperation{Root: top, Start: top}, size)
+	// A bounded size gets FUSE to return names; the syscall layer checks size.
+	names, err := vfsObj.ListXattrAt(ctx, fs.creds, &vfs.PathOperation{Root: top, Start: top}, linux.XATTR_LIST_MAX)
 	if err != nil {
 		return nil, err
 	}
 
-	// Filter out all overlay attributes.
+	// Filter out overlay attributes and hidden trusted.* names.
+	canListTrusted := creds.HasRootCapability(linux.CAP_SYS_ADMIN)
 	n := 0
 	for _, name := range names {
-		if !fs.isOverlayXattr(name) {
-			names[n] = name
-			n++
+		if fs.isOverlayXattr(name) {
+			continue
 		}
+		if !canListTrusted && strings.HasPrefix(name, linux.XATTR_TRUSTED_PREFIX) {
+			continue
+		}
+		names[n] = name
+		n++
 	}
 	return names[:n], err
 }
@@ -2196,6 +2333,60 @@ func (fs *filesystem) setPosixACLLocked(ctx context.Context, d *dentry, creds *a
 	return newACL, mode, nil
 }
 
+// canMove returns false if d is a merge or lower directory in noxattr mode.
+// gVisor moves those by copying up their descendants and marking them
+// opaque, which needs xattrs; Linux needs redirect_dir instead. Like
+// fs/overlayfs/dir.c:ovl_can_move().
+//
+// Preconditions: fs.renameMu must be locked.
+func (fs *filesystem) canMove(d *dentry) bool {
+	return !fs.noxattr || !d.isDir() || len(d.lowerVDs) == 0
+}
+
+// canMoveInto returns false if d is a directory that needs an opaque marker
+// to move into newParent, and noxattr means the marker can't be set. If
+// noxattrInconclusive, checkSetOpaque() decides instead.
+//
+// Preconditions: fs.renameMu must be locked.
+func (fs *filesystem) canMoveInto(d, newParent *dentry) bool {
+	return !fs.noxattr || fs.noxattrInconclusive || !d.isDir() || len(newParent.lowerVDs) == 0
+}
+
+// checkSetOpaque marks the directory at pop opaque before it's renamed, like
+// Linux's fs/overlayfs/dir.c:ovl_set_opaque_xerr() with xerr = -EXDEV. If the
+// upper layer doesn't support xattrs, it sets noxattr and returns EXDEV,
+// similar to fs/overlayfs/util.c:ovl_check_setxattr(). It skips that
+// function's noxattr check, since RenameAt() checks canMoveInto() first.
+//
+// Linux skips this for a directory that's already opaque, whereas gVisor
+// doesn't track that, so it falls back to a marker that's already set if the
+// write is denied. Permission to write user.* xattrs depends on the inode, but
+// reading the marker is usually still allowed. Reading only after a denied
+// write avoids extra I/O when the write succeeds.
+//
+// Preconditions: fs.renameMu must be locked for writing.
+func (fs *filesystem) checkSetOpaque(ctx context.Context, vfsObj *vfs.VirtualFilesystem, pop *vfs.PathOperation) error {
+	err := vfsObj.SetXattrAt(ctx, fs.creds, pop, &vfs.SetXattrOptions{
+		Name:  fs.xattrOpaque,
+		Value: "y",
+	})
+	if linuxerr.Equals(linuxerr.EOPNOTSUPP, err) {
+		log.Warningf("cannot set %s xattr on upper", fs.xattrOpaque)
+		fs.noxattr = true
+		fs.noxattrInconclusive = false
+		return linuxerr.EXDEV
+	}
+	if linuxerr.Equals(linuxerr.EPERM, err) || linuxerr.Equals(linuxerr.EACCES, err) {
+		if val, getErr := vfsObj.GetXattrAt(ctx, fs.creds, pop, &vfs.GetXattrOptions{
+			Name: fs.xattrOpaque,
+			Size: 1,
+		}); getErr == nil && val == "y" {
+			return nil
+		}
+	}
+	return err
+}
+
 // PrependPath implements vfs.FilesystemImpl.PrependPath.
 func (fs *filesystem) PrependPath(ctx context.Context, vfsroot, vd vfs.VirtualDentry, b *fspath.Builder) error {
 	return genericPrependPath(fs, vfsroot, vd.Mount(), vd.Dentry().Impl().(*dentry), b)
@@ -2204,6 +2395,69 @@ func (fs *filesystem) PrependPath(ctx context.Context, vfsroot, vd vfs.VirtualDe
 // IsDescendant implements vfs.FilesystemImpl.IsDescendant.
 func (fs *filesystem) IsDescendant(vfsroot, vd vfs.VirtualDentry) bool {
 	return genericIsDescendant(fs, vfsroot.Dentry(), vd.Dentry().Impl().(*dentry))
+}
+
+// LandlockCheckedOps implements vfs.LandlockCheckingFilesystemImpl.LandlockCheckedOps.
+func (*filesystem) LandlockCheckedOps() vfs.LandlockOps {
+	return vfs.LandlockOpOpen | vfs.LandlockOpMkdir | vfs.LandlockOpMknod | vfs.LandlockOpSymlink |
+		vfs.LandlockOpUnlink | vfs.LandlockOpRmdir | vfs.LandlockOpLink | vfs.LandlockOpRename
+}
+
+// LandlockDetachDeletedOnSave implements
+// vfs.LandlockDetachingFilesystemImpl.LandlockDetachDeletedOnSave. An overlay
+// file keeps its layer files alive, so an overlay cannot save a deleted file
+// if any of its layers cannot. For example, the root filesystem overlay of a
+// container, whose lower layer is a gofer filesystem, returns true.
+func (fs *filesystem) LandlockDetachDeletedOnSave() bool {
+	return fs.landlockDetachDeleted
+}
+
+// LandlockFileDeletedOnSave implements
+// vfs.LandlockDetachingFilesystemImpl.LandlockFileDeletedOnSave. An overlay
+// file counts as deleted if it was deleted on the overlay, or if any of its
+// layer files counts as deleted on its layer's filesystem, such as a lower
+// layer file deleted directly on its gofer filesystem: the overlay file keeps
+// its layer files alive, so the checkpoint would fail on them.
+func (fs *filesystem) LandlockFileDeletedOnSave(vd *vfs.Dentry) bool {
+	if vd.IsDead() {
+		return true
+	}
+	d := vd.Impl().(*dentry)
+	d.copyMu.RLock()
+	upperVD := d.upperVD
+	d.copyMu.RUnlock()
+	if layerFileDeletedOnSave(upperVD) {
+		return true
+	}
+	for _, lowerVD := range d.lowerVDs {
+		if layerFileDeletedOnSave(lowerVD) {
+			return true
+		}
+	}
+	return false
+}
+
+// LandlockStackDepth implements
+// vfs.LandlockDetachingFilesystemImpl.LandlockStackDepth.
+func (fs *filesystem) LandlockStackDepth() int {
+	return fs.stackDepth
+}
+
+// WalkAncestors implements vfs.FilesystemImpl.WalkAncestors.
+func (fs *filesystem) WalkAncestors(d *vfs.Dentry, visit func(*vfs.Dentry) bool) {
+	genericWalkAncestors(fs, d.Impl().(*dentry), visit)
+}
+
+// CachedChild implements vfs.FilesystemImpl.CachedChild.
+func (fs *filesystem) CachedChild(d *vfs.Dentry, name string) *vfs.Dentry {
+	parent := d.Impl().(*dentry)
+	parent.dirMu.Lock()
+	defer parent.dirMu.Unlock()
+	child := parent.children[name]
+	if child == nil || !child.TryIncRef() {
+		return nil
+	}
+	return &child.vfsd
 }
 
 // MountOptions implements vfs.FilesystemImpl.MountOptions.

@@ -102,6 +102,7 @@ go_test(
     srcs = [
         "bootposture_test.go",
         "capability_test.go",
+        "debug_test.go",
         "delete_test.go",
         "do_test.go",
         "exec_test.go",
@@ -112,6 +113,7 @@ go_test(
         "mitigate_test.go",
         "passfd_test.go",
         "pidfile_test.go",
+        "ps_test.go",
         "read_test.go",
         "sandboxexec_test.go",
         "spec_test.go",
@@ -145,6 +147,7 @@ go_test(
         "//runsc/config",
         "//runsc/container",
         "//runsc/flag",
+        "//runsc/gofer/fs/filter",
         "//runsc/gvisorbinaries",
         "//runsc/mitigate",
         "//runsc/sandbox",
@@ -158,20 +161,5 @@ go_test(
         "@com_github_opencontainers_runtime_spec//specs-go/features:go_default_library",
         "@org_golang_google_protobuf//proto:go_default_library",
         "@org_golang_x_sys//unix:go_default_library",
-    ],
-)
-
-go_test(
-    name = "statefile_output_permissions_test",
-    srcs = [
-        "statefile_fixture_test.go",
-        "statefile_output_permissions_test.go",
-    ],
-    data = ["//:release"],  # keep
-    embed = [":cmd"],
-    deps = [
-        "//pkg/state/statefile",
-        "//pkg/test/testutil",
-        "//runsc/specutils",
     ],
 )

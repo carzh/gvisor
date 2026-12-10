@@ -52,11 +52,12 @@ steps:
     commands:
       # Stamps the binaries below with release-<name>.
       - ./.buildkite/scripts/release/tag.sh stage
-      - "make BAZEL_OPTIONS='--config=x86_64 --compilation_mode=opt' artifacts/x86_64"
-      - "make BAZEL_OPTIONS='--config=aarch64 --compilation_mode=opt' artifacts/aarch64"
-      - make artifacts-python
+      - make BAZEL_OPTIONS=--compilation_mode=opt artifacts-all
+      - make artifacts-python RELEASE_NAME="$$(date -u +%Y.%m.%d.%H%M%S)"
       - make release RELEASE_NIGHTLY=$$RELEASE_NIGHTLY
-      - (cd repo && gcloud storage cp --recursive . gs://gvisor/releases/)
+      # `apt update` fails while CDN serves the old `InRelease` with the new
+      # `Packages`, so make cache pretty short.
+      - (cd repo && gcloud storage cp --recursive --cache-control='public, max-age=45' . gs://gvisor/releases/)
       # Pushes release-<name> to GitHub.
       - ./.buildkite/scripts/release/tag.sh publish
       # Pushes the wheel from Artifact Registry to PyPI. Only runs if the rest

@@ -309,6 +309,11 @@ func (t *Task) Clone(args *linux.CloneArgs) (ThreadID, *SyscallControl, error) {
 			t.tg.pidns.owner.mu.RUnlock()
 		}
 		tg = t.k.NewThreadGroup(pidns, sh, termSig, tg.limits.GetCopy())
+		// Hold a temporary liveGoroutines count across NewTask publication so
+		// a concurrent ThreadGroup.WaitExited cannot return before the later
+		// deferred nt.Start acquires the child's own count.
+		tg.liveGoroutines.Add(1)
+		defer tg.liveGoroutines.Done()
 		tg.oomScoreAdj = atomicbitops.FromInt32(t.tg.oomScoreAdj.Load())
 		tg.coredumpFilter = atomicbitops.FromUint32(t.tg.coredumpFilter.Load())
 		rseqAddr = t.rseqAddr
@@ -426,11 +431,7 @@ func (t *Task) Clone(args *linux.CloneArgs) (ThreadID, *SyscallControl, error) {
 	// "If fork/clone and execve are allowed by @prog, any child processes will
 	// be constrained to the same filters and system call ABI as the parent." -
 	// Documentation/prctl/seccomp_filter.txt
-	if ts := t.seccomp.Load(); ts != nil {
-		nt.seccomp.Store(ts.copy())
-	} else {
-		nt.seccomp.Store(nil)
-	}
+	nt.seccomp.Store(t.seccomp.Load())
 	if args.Flags&linux.CLONE_VFORK != 0 {
 		nt.vforkParent.Store(t)
 	}

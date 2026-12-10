@@ -1,5 +1,6 @@
 """Rules assembling the gVisor release binaries in their installed layout."""
 
+load("//tools:arch.bzl", "arch_transition")
 load("//tools:defs.bzl", "COPY_FILE_TOOLCHAINS", "copy_file_action", "cov_available", "tar")
 
 # FLAVORS are the instrumentation flavors of gVisor binaries.
@@ -81,6 +82,25 @@ def _single_file(target):
         fail("expected exactly one file in %s, got %d" % (target.label, len(files)))
     return files[0]
 
+def _release_archives_impl(ctx):
+    outputs = []
+    for arch, packages in ctx.split_attr.packages.items():
+        # Match the architecture directories used by the Make release targets.
+        directory = {"amd64": "x86_64", "arm64": "aarch64"}[arch]
+        for src in packages[DefaultInfo].files.to_list():
+            out = ctx.actions.declare_file("%s/%s/%s" % (ctx.label.name, directory, src.basename))
+            ctx.actions.symlink(output = out, target_file = src)
+            outputs.append(out)
+    return [DefaultInfo(files = depset(outputs))]
+
+release_archives = rule(
+    implementation = _release_archives_impl,
+    attrs = {
+        "packages": attr.label(cfg = arch_transition, mandatory = True),
+    },
+    doc = "Builds release packages for both architectures, keeping their identical filenames in separate directories.",
+)
+
 def _release_files_impl(ctx):
     layout = []
     for target in ctx.attr.bins:
@@ -130,6 +150,21 @@ release_files = rule(
     toolchains = COPY_FILE_TOOLCHAINS,
 )
 
+def release_layout(flavor, bins):
+    """Returns release binary labels mapped to their installed filenames.
+
+    Args:
+      flavor: One of FLAVORS.
+      bins: Additional top-level binary labels mapped to installed filenames.
+
+    Returns:
+      A dict from binary labels to installed paths.
+    """
+    files = {RUNSC[flavor]: "runsc"}
+    files.update(bins)
+    files.update({src: "gvisor-bin/" + path for src, path in sidecars(flavor).items()})
+    return files
+
 def release_tars(name, flavor, bins, basename = None, visibility = None):
     """Builds the two downloadable release archives for an instrumentation flavor.
 
@@ -142,9 +177,7 @@ def release_tars(name, flavor, bins, basename = None, visibility = None):
     """
     if not cov_available and "coverage" in flavor:
         return
-    files = {RUNSC[flavor]: "runsc"}
-    files.update(bins)
-    files.update({src: "gvisor-bin/" + path for src, path in sidecars(flavor).items()})
+    files = release_layout(flavor, bins)
 
     # A fixed timestamp, numeric root ownership and executable modes make the
     # archive independent of the worker that built it.

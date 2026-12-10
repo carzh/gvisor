@@ -106,7 +106,13 @@ func (fd *tunFD) Ioctl(ctx context.Context, uio usermem.IO, sysno uintptr, args 
 				ctx.Warningf("Unsupported tun flags: %x", linuxFlags)
 			}
 		}
-		return 0, fd.device.SetIff(ctx, stack.Stack, req.Name(), flags)
+		req.IFName[len(req.IFName)-1] = 0
+		if err := fd.device.SetIff(ctx, stack.Stack, req.Name(), flags); err != nil {
+			return 0, err
+		}
+		req.SetName(fd.device.Name())
+		_, err = req.CopyOut(t, data)
+		return 0, err
 
 	case linux.TUNSETPERSIST:
 		v := args[2].Uint()
@@ -114,7 +120,7 @@ func (fd *tunFD) Ioctl(ctx context.Context, uio usermem.IO, sysno uintptr, args 
 
 	case linux.TUNGETIFF:
 		var req linux.IFReq
-		copy(req.IFName[:], fd.device.Name())
+		req.SetName(fd.device.Name())
 		hostarch.ByteOrder.PutUint16(req.Data[:], netstack.TUNFlagsToLinux(fd.device.Flags()))
 		_, err := req.CopyOut(t, data)
 		return 0, err
@@ -141,14 +147,7 @@ func (fd *tunFD) Read(ctx context.Context, dst usermem.IOSequence, opts vfs.Read
 		return 0, err
 	}
 	defer data.Release()
-
-	size := data.Size()
-	n, err := io.CopyN(dst.Writer(ctx), data, dst.NumBytes())
-	if n > 0 && n < int64(size) {
-		// Not an error for partial copying. Packet truncated.
-		err = nil
-	}
-	return int64(n), err
+	return data.ReadToWriter(dst.Writer(ctx), dst.NumBytes())
 }
 
 // PWrite implements vfs.FileDescriptionImpl.PWrite.
@@ -168,12 +167,12 @@ func (fd *tunFD) Write(ctx context.Context, src usermem.IOSequence, opts vfs.Wri
 	if int64(mtu) < src.NumBytes() {
 		return 0, unix.EMSGSIZE
 	}
-	data := buffer.NewView(int(src.NumBytes()))
-	defer data.Release()
-	if _, err := io.CopyN(data, src.Reader(ctx), src.NumBytes()); err != nil {
+	view := buffer.NewView(int(src.NumBytes()))
+	if _, err := io.CopyN(view, src.Reader(ctx), src.NumBytes()); err != nil {
+		view.Release()
 		return 0, err
 	}
-	return fd.device.Write(data)
+	return fd.device.Write(buffer.MakeWithView(view))
 }
 
 // Readiness implements watier.Waitable.Readiness.

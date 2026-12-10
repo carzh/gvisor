@@ -19,8 +19,8 @@ import (
 	"context"
 	"io"
 	"net"
+	"net/netip"
 	"runtime/debug"
-	"strconv"
 	"sync"
 	"syscall"
 	"time"
@@ -78,6 +78,10 @@ var netgoferCaps = &specs.LinuxCapabilities{}
 // intercepts traffic from the sandbox and forwards it to the host network via
 // host sockets (translating source IP to host/pod IP).
 //
+// If --passt-fd is set, netgofer runs in passt mode instead: it copies packets
+// between the sandbox and a passt process, which opens the host sockets. See
+// passt.go.
+//
 // Limitations:
 //   - Only outbound TCP and UDP traffic is supported. ICMP and inbound
 //     connections are not supported.
@@ -90,6 +94,7 @@ type Netgofer struct {
 	util.InternalSubCommand
 
 	udsFD          int
+	passtFD        int
 	mtu            int
 	applyCaps      bool
 	allowLoopback  bool
@@ -122,6 +127,7 @@ func (*Netgofer) Usage() string {
 // SetFlags implements subcommands.Command.
 func (n *Netgofer) SetFlags(f *flag.FlagSet) {
 	f.IntVar(&n.udsFD, "uds-fd", -1, "FD of the host side UDS")
+	f.IntVar(&n.passtFD, "passt-fd", -1, "FD of a connected SOCK_STREAM socket to passt. If set, netgofer runs in passt mode")
 	f.IntVar(&n.mtu, "mtu", DefaultMTU, "MTU for the network interface")
 	f.BoolVar(&n.applyCaps, "apply-caps", true, "if true, apply capabilities to restrict what the netgofer process can do")
 	f.IntVar(&n.maxActiveConns, "max-active-conns", defaultMaxActiveConns, "maximum number of concurrent active connections")
@@ -132,13 +138,14 @@ func (n *Netgofer) SetFlags(f *flag.FlagSet) {
 // Execute implements subcommands.Command.
 func (n *Netgofer) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcommands.ExitStatus {
 	if n.udsFD < 0 {
+		n.closeFDs()
 		if f.Usage != nil {
 			f.Usage()
 		}
 		return subcommands.ExitUsageError
 	}
 	if f.NArg() != 1 {
-		_ = unix.Close(n.udsFD)
+		n.closeFDs()
 		if f.Usage != nil {
 			f.Usage()
 		}
@@ -147,12 +154,12 @@ func (n *Netgofer) Execute(_ context.Context, f *flag.FlagSet, args ...any) subc
 	sandboxID := f.Arg(0)
 
 	if len(args) == 0 {
-		_ = unix.Close(n.udsFD)
+		n.closeFDs()
 		return util.Errorf("missing config")
 	}
 	conf, ok := args[0].(*config.Config)
 	if !ok {
-		_ = unix.Close(n.udsFD)
+		n.closeFDs()
 		return util.Errorf("first argument must be *config.Config, got %T", args[0])
 	}
 
@@ -163,18 +170,24 @@ func (n *Netgofer) Execute(_ context.Context, f *flag.FlagSet, args ...any) subc
 
 	if n.applyCaps {
 		if config.CgoEnabled {
-			log.Warningf("Need to re-exec in order to drop capabilities, due to cgo build. Use a pure-Go gVisor build to avoid this.")
-			// Clear FD_CLOEXEC so udsFD survives re-exec.
+			log.Warningf("PERF: Need to re-exec in order to drop capabilities, due to cgo build. This slows down gVisor startup. Use a pure-Go gVisor build for faster startup.")
+			// Clear FD_CLOEXEC so udsFD and passtFD survive re-exec.
 			if _, _, errno := unix.RawSyscall(unix.SYS_FCNTL, uintptr(n.udsFD), unix.F_SETFD, 0); errno != 0 {
-				_ = unix.Close(n.udsFD)
+				n.closeFDs()
 				return util.Errorf("error clearing CLOEXEC on udsFD: %v", errno)
+			}
+			if n.passtFD >= 0 {
+				if _, _, errno := unix.RawSyscall(unix.SYS_FCNTL, uintptr(n.passtFD), unix.F_SETFD, 0); errno != 0 {
+					n.closeFDs()
+					return util.Errorf("error clearing CLOEXEC on passtFD: %v", errno)
+				}
 			}
 			reexecArgs := sandboxsetup.PrepareArgs(n.Name(), f, map[string]string{"apply-caps": "false"})
 			util.Fatalf("setCapsAndCallSelf(%v, %v): %v", reexecArgs, netgoferCaps, sandboxsetup.SetCapsAndCallSelf(reexecArgs, netgoferCaps))
 			panic("unreachable")
 		}
 		if err := sandboxsetup.ApplyCapsAllThreads(netgoferCaps, nil); err != nil {
-			_ = unix.Close(n.udsFD)
+			n.closeFDs()
 			return util.Errorf("dropping capabilities: %v", err)
 		}
 	}
@@ -184,8 +197,21 @@ func (n *Netgofer) Execute(_ context.Context, f *flag.FlagSet, args ...any) subc
 	stopProfiling := profile.Start(profileOpts)
 	defer stopProfiling()
 
-	// TODO(b/518947343): Add support for rootless mode.
+	if n.passtFD >= 0 {
+		return n.runPasstMode(conf)
+	}
 	return n.runProxyMode(conf)
+}
+
+// closeFDs closes the FDs that netgofer received from runsc. Execute calls it
+// on error paths before the FDs are handed to a run mode.
+func (n *Netgofer) closeFDs() {
+	if n.udsFD >= 0 {
+		_ = unix.Close(n.udsFD)
+	}
+	if n.passtFD >= 0 {
+		_ = unix.Close(n.passtFD)
+	}
 }
 
 func (n *Netgofer) runProxyMode(conf *config.Config) subcommands.ExitStatus {
@@ -311,11 +337,6 @@ func (n *Netgofer) runProxyMode(conf *config.Config) subcommands.ExitStatus {
 	// fdbased.New must run before netgoferfilter.Install because it calls
 	// fstat on the UDS FD, which is disallowed by the seccomp filter.
 	var err error
-	// TODO(b/518947343): After the sentry closes its end of the UDS,
-	// recvmmsg returns zero-length messages instead of EAGAIN, so the
-	// RecvMMsg dispatcher below spins instead of exiting. Fix this by
-	// making fdbased's recvMMsgDispatcher treat a zero-length message as
-	// EOF, which keeps RecvMMsg batching.
 	linkEP, err = fdbased.New(&fdbased.Options{
 		FDs:                []int{n.udsFD},
 		MTU:                mtu,
@@ -341,6 +362,7 @@ func (n *Netgofer) runProxyMode(conf *config.Config) subcommands.ExitStatus {
 		if err := netgoferfilter.Install(netgoferfilter.Options{
 			ProfileEnabled: conf.ProfileEnable || n.profileEnabled,
 			CgoEnabled:     config.CgoEnabled,
+			Mode:           netgoferfilter.ProxyMode,
 		}); err != nil {
 			log.Warningf("Failed to install seccomp filters: %v", err)
 			return subcommands.ExitFailure
@@ -380,7 +402,8 @@ func (n *Netgofer) runProxyMode(conf *config.Config) subcommands.ExitStatus {
 		switch linkErr.(type) {
 		case *tcpip.ErrConnectionReset, *tcpip.ErrClosedForReceive:
 			// Normal peer disconnect when the sandbox closes its end of the
-			// SOCK_SEQPACKET UDS socket (POLLHUP -> ECONNRESET).
+			// SOCK_SEQPACKET UDS socket (POLLHUP -> ECONNRESET, or 0-length
+			// recvmmsg -> ErrClosedForReceive).
 		default:
 			log.Warningf("UDS link endpoint closed with error: %v", linkErr)
 			return subcommands.ExitFailure
@@ -405,10 +428,10 @@ func (n *Netgofer) runProxyMode(conf *config.Config) subcommands.ExitStatus {
 // and the host kernel use the same pod IP.
 func (n *Netgofer) proxyOutboundRequest(ctx context.Context, r *tcp.ForwarderRequest) {
 	id := r.ID()
-	originalDst := net.JoinHostPort(id.LocalAddress.String(), strconv.Itoa(int(id.LocalPort)))
+	originalDst := id.Local.String()
 	log.Debugf("Connection target: %q", originalDst)
 
-	if !n.egressFilter.Allows(id.LocalAddress, id.LocalPort) {
+	if !n.egressFilter.Allows(id.Local.Addr(), id.Local.Port()) {
 		log.Warningf("Rejecting connection to disallowed destination %q", originalDst)
 		r.Complete(true)
 		return
@@ -466,13 +489,12 @@ func (n *Netgofer) proxyOutboundRequest(ctx context.Context, r *tcp.ForwarderReq
 }
 
 func (n *Netgofer) handleOutboundUDPRequest(ctx context.Context, wg *sync.WaitGroup, wgMu *sync.Mutex, stopping *bool, rejectLog log.Logger, r *udp.ForwarderRequest) bool {
-	id := r.ID()
-	originalDst := net.JoinHostPort(id.LocalAddress.String(), strconv.Itoa(int(id.LocalPort)))
+	originalDst := r.ID().Local
 	if log.IsLogging(log.Debug) {
 		log.Debugf("UDP target: %q", originalDst)
 	}
 
-	if !n.egressFilter.Allows(id.LocalAddress, id.LocalPort) {
+	if !n.egressFilter.Allows(originalDst.Addr(), originalDst.Port()) {
 		rejectLog.Warningf("Rejecting UDP datagram to disallowed destination %q", originalDst)
 		return false
 	}
@@ -527,13 +549,13 @@ func newOutboundUDPDialer() net.Dialer {
 	}
 }
 
-func (n *Netgofer) proxyOutboundUDP(ctx context.Context, c *gonet.UDPConn, originalDst string) {
+func (n *Netgofer) proxyOutboundUDP(ctx context.Context, c *gonet.UDPConn, originalDst netip.AddrPort) {
 	dial := n.dialContext
 	if dial == nil {
 		dialer := newOutboundUDPDialer()
 		dial = dialer.DialContext
 	}
-	hostConn, err := dial(ctx, "udp", originalDst)
+	hostConn, err := dial(ctx, "udp", originalDst.String())
 	if err != nil {
 		log.Warningf("Failed to dial UDP target %q: %v", originalDst, err)
 		return

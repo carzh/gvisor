@@ -42,6 +42,7 @@ package fdbased
 
 import (
 	"fmt"
+	"net/netip"
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/atomicbitops"
@@ -614,6 +615,7 @@ const (
 
 	_VIRTIO_NET_HDR_GSO_TCPV4 = 1
 	_VIRTIO_NET_HDR_GSO_TCPV6 = 4
+	_VIRTIO_NET_HDR_GSO_ECN   = 0x80
 )
 
 // AddHeader implements stack.LinkEndpoint.AddHeader.
@@ -880,7 +882,7 @@ func (e *endpoint) WritePackets(pkts stack.PacketBufferList) (int, tcpip.Error) 
 }
 
 // InjectOutbound implements stack.InjectableEndpoint.InjectOutbound.
-func (e *endpoint) InjectOutbound(dest tcpip.Address, packet *buffer.View) tcpip.Error {
+func (e *endpoint) InjectOutbound(dest netip.Addr, packet *buffer.View) tcpip.Error {
 	if errno := rawfile.NonBlockingWrite(e.fds[0].fd, packet.AsSlice()); errno != 0 {
 		return tcpip.TranslateErrno(errno)
 	}

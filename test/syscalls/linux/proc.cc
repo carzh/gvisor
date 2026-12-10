@@ -75,6 +75,7 @@
 #include "absl/strings/str_join.h"
 #include "absl/strings/str_split.h"
 #include "absl/strings/string_view.h"
+#include "absl/strings/strip.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/synchronization/notification.h"
 #include "absl/time/clock.h"
@@ -1546,6 +1547,176 @@ TEST(ProcSelfFdInfo, Flags) {
   EXPECT_THAT(fd_info, HasSubstr(absl::StrFormat("flags:\t%#o", flags)));
 }
 
+// A child holds a file open at a known offset so another process can try to
+// read /proc/<pid>/fdinfo/<fd>.
+constexpr int kFdinfoOffset = 7;
+constexpr int kFdinfoOwner = 1000;
+constexpr int kFdinfoOther = 1001;
+
+struct FdinfoTarget {
+  pid_t pid = -1;
+  int fd = -1;
+  int stopfd = -1;
+};
+
+void StopFdinfoTarget(FdinfoTarget* target) {
+  if (target->stopfd >= 0) {
+    char ok = 1;
+    WriteFd(target->stopfd, &ok, sizeof(ok));
+    close(target->stopfd);
+    target->stopfd = -1;
+  }
+  if (target->pid > 0) {
+    RetryEINTR(waitpid)(target->pid, nullptr, 0);
+    target->pid = -1;
+  }
+}
+
+PosixErrorOr<FdinfoTarget> StartFdinfoTarget() {
+  ASSIGN_OR_RETURN_ERRNO(auto file, TempPath::CreateFileWith(
+                                        GetAbsoluteTestTmpdir(),
+                                        std::string(kFdinfoOffset, 'a'), 0644));
+  int ready[2];
+  int stop[2];
+  RETURN_ERROR_IF_SYSCALL_FAIL(pipe(ready));
+  RETURN_ERROR_IF_SYSCALL_FAIL(pipe(stop));
+
+  pid_t pid = fork();
+  if (pid < 0) {
+    int err = errno;
+    close(ready[0]);
+    close(ready[1]);
+    close(stop[0]);
+    close(stop[1]);
+    return PosixError(err, "fork");
+  }
+  if (pid == 0) {
+    close(ready[0]);
+    close(stop[1]);
+    TEST_PCHECK(syscall(SYS_setuid, kFdinfoOwner) == 0);
+    // setuid clears dumpability. Restore it so a peer with the same uid can
+    // pass the ptrace read check.
+    TEST_PCHECK(prctl(PR_SET_DUMPABLE, SUID_DUMP_USER) == 0);
+    int fd = open(file.path().c_str(), O_RDONLY);
+    TEST_PCHECK(fd >= 0);
+    char buf[kFdinfoOffset];
+    TEST_CHECK(ReadFd(fd, buf, sizeof(buf)) == sizeof(buf));
+    TEST_CHECK(WriteFd(ready[1], &fd, sizeof(fd)) == sizeof(fd));
+    close(ready[1]);
+    char ok = 0;
+    TEST_CHECK(ReadFd(stop[0], &ok, sizeof(ok)) == sizeof(ok));
+    _exit(0);
+  }
+
+  close(ready[1]);
+  close(stop[0]);
+  FdinfoTarget target;
+  target.pid = pid;
+  target.stopfd = stop[1];
+  if (ReadFd(ready[0], &target.fd, sizeof(target.fd)) != sizeof(target.fd)) {
+    int err = errno;
+    close(ready[0]);
+    StopFdinfoTarget(&target);
+    return PosixError(err == 0 ? EIO : err, "read child fd");
+  }
+  close(ready[0]);
+  return target;
+}
+
+std::string FdinfoDir(pid_t pid) {
+  return absl::StrCat("/proc/", pid, "/fdinfo");
+}
+
+std::string FdinfoPath(const FdinfoTarget& target) {
+  return absl::StrCat(FdinfoDir(target.pid), "/", target.fd);
+}
+
+// Another uid cannot open /proc/<pid>/fdinfo or a file inside it. The mode
+// stays 0555/0444; the ptrace read check is what refuses the open.
+TEST(ProcPidFdInfo, DifferentUser) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SETUID)));
+
+  FdinfoTarget target = ASSERT_NO_ERRNO_AND_VALUE(StartFdinfoTarget());
+  auto cleanup = Cleanup([&] { StopFdinfoTarget(&target); });
+
+  ScopedThread([&] {
+    EXPECT_THAT(syscall(SYS_setuid, kFdinfoOther), SyscallSucceeds());
+    // /proc/self/fdinfo is mode 0555, so W_OK fails for this thread.
+    EXPECT_THAT(access("/proc/self/fdinfo", W_OK),
+                SyscallFailsWithErrno(EACCES));
+    EXPECT_THAT(open(FdinfoDir(target.pid).c_str(), O_RDONLY | O_DIRECTORY),
+                SyscallFailsWithErrno(EACCES));
+    EXPECT_THAT(open(FdinfoPath(target).c_str(), O_RDONLY),
+                SyscallFailsWithErrno(EACCES));
+  });
+}
+
+// A different process with the same uid can read the file offset.
+TEST(ProcPidFdInfo, SameUser) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SETUID)));
+
+  FdinfoTarget target = ASSERT_NO_ERRNO_AND_VALUE(StartFdinfoTarget());
+  auto cleanup = Cleanup([&] { StopFdinfoTarget(&target); });
+
+  ScopedThread([&] {
+    EXPECT_THAT(syscall(SYS_setuid, kFdinfoOwner), SyscallSucceeds());
+    auto fd_info = ASSERT_NO_ERRNO_AND_VALUE(GetContents(FdinfoPath(target)));
+    EXPECT_THAT(fd_info,
+                HasSubstr(absl::StrCat("pos:\t", kFdinfoOffset, "\n")));
+  });
+}
+
+// CAP_SYS_PTRACE allows a different uid to read the file offset.
+TEST(ProcPidFdInfo, DifferentUserPtrace) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SETUID)));
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_PTRACE)));
+
+  FdinfoTarget target = ASSERT_NO_ERRNO_AND_VALUE(StartFdinfoTarget());
+  auto cleanup = Cleanup([&] { StopFdinfoTarget(&target); });
+
+  ScopedThread([&] {
+    EXPECT_THAT(prctl(PR_SET_KEEPCAPS, 1, 0, 0, 0), SyscallSucceeds());
+    EXPECT_THAT(syscall(SYS_setuid, kFdinfoOther), SyscallSucceeds());
+    EXPECT_NO_ERRNO(SetCapability(CAP_SYS_PTRACE, true));
+    auto fd_info = ASSERT_NO_ERRNO_AND_VALUE(GetContents(FdinfoPath(target)));
+    EXPECT_THAT(fd_info,
+                HasSubstr(absl::StrCat("pos:\t", kFdinfoOffset, "\n")));
+  });
+}
+
+// Reading /proc/self/fdinfo/N must not keep the file open after N is closed.
+TEST(ProcSelfFdInfo, ReadDoesNotDelayClose) {
+  int fds[2];
+  ASSERT_THAT(pipe2(fds, O_NONBLOCK), SyscallSucceeds());
+  const FileDescriptor rfd(fds[0]);
+  FileDescriptor wfd(fds[1]);
+
+  ASSERT_NO_ERRNO_AND_VALUE(
+      GetContents(absl::StrCat("/proc/self/fdinfo/", wfd.get())));
+  ASSERT_THAT(close(wfd.release()), SyscallSucceeds());
+
+  // The write end is closed, so the reader sees EOF rather than EAGAIN.
+  char c;
+  EXPECT_THAT(read(rfd.get(), &c, 1), SyscallSucceedsWithValue(0));
+}
+
+// Following /proc/self/fd/N must not keep the file open after N is closed.
+TEST(ProcSelfFd, FollowDoesNotDelayClose) {
+  int fds[2];
+  ASSERT_THAT(pipe2(fds, O_NONBLOCK), SyscallSucceeds());
+  const FileDescriptor rfd(fds[0]);
+  FileDescriptor wfd(fds[1]);
+
+  struct stat st;
+  ASSERT_THAT(stat(absl::StrCat("/proc/self/fd/", wfd.get()).c_str(), &st),
+              SyscallSucceeds());
+  ASSERT_THAT(close(wfd.release()), SyscallSucceeds());
+
+  // The write end is closed, so the reader sees EOF rather than EAGAIN.
+  char c;
+  EXPECT_THAT(read(rfd.get(), &c, 1), SyscallSucceedsWithValue(0));
+}
+
 TEST(ProcSelfExe, Absolute) {
   auto exe = ASSERT_NO_ERRNO_AND_VALUE(ReadLink("/proc/self/exe"));
   EXPECT_EQ(exe[0], '/');
@@ -2475,6 +2646,18 @@ TEST(ProcPidStatTest, VmStats) {
   EXPECT_TRUE(IsDigits(data_str.substr(0, data_str.length() - 3))) << data_str;
   // ... which is not 0.
   EXPECT_NE('0', data_str[0]);
+
+  // VmSwap is present, and may be 0.
+  const auto swap_it = status.find("VmSwap");
+  ASSERT_NE(swap_it, status.end());
+
+  absl::string_view swap_str(swap_it->second);
+
+  // Room for the " kB" suffix plus at least one digit.
+  ASSERT_GT(swap_str.length(), 3);
+  EXPECT_TRUE(absl::EndsWith(swap_str, " kB"));
+  // Everything else is part of a number.
+  EXPECT_TRUE(IsDigits(swap_str.substr(0, swap_str.length() - 3))) << swap_str;
 }
 
 // Hold /proc/[pid]/stat open across reap; a successful read must not start
@@ -2553,6 +2736,78 @@ TEST(ProcPidStatTest, ReapedTaskNeverReportsPIDZero) {
   reader3.Join();
   reader4.Join();
   EXPECT_FALSE(reported_zero.load(std::memory_order_relaxed));
+}
+
+// Returns the value of a "<field>:\t<n> kB" entry in parsed /proc/self/status.
+PosixErrorOr<uint64_t> ParseProcStatusKB(
+    const absl::btree_map<std::string, std::string>& status,
+    absl::string_view field) {
+  const auto it = status.find(field);
+  if (it == status.end()) {
+    return PosixError(ENOENT, absl::StrCat(field, " not found"));
+  }
+  absl::string_view number = it->second;
+  uint64_t kb;
+  if (!absl::ConsumeSuffix(&number, " kB") || !absl::SimpleAtoi(number, &kb)) {
+    return PosixError(EINVAL, absl::StrCat(field, ": ", it->second));
+  }
+  return kb;
+}
+
+PosixErrorOr<uint64_t> ProcSelfStatusKB(absl::string_view field) {
+  ASSIGN_OR_RETURN_ERRNO(std::string contents,
+                         GetContents("/proc/self/status"));
+  absl::btree_map<std::string, std::string> status;
+  ASSIGN_OR_RETURN_ERRNO(status, ParseProcStatus(contents));
+  return ParseProcStatusKB(status, field);
+}
+
+// VmHWM is the peak resident set size: it stays above VmRSS after memory is
+// released.
+TEST(ProcPidStatusTest, VmHWM) {
+  constexpr uint64_t kMappingKB = 64 * 1024;
+  uint64_t rss_mapped = 0;
+  {
+    const Mapping mapping = ASSERT_NO_ERRNO_AND_VALUE(MmapAnon(
+        kMappingKB * 1024, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_POPULATE));
+    rss_mapped = ASSERT_NO_ERRNO_AND_VALUE(ProcSelfStatusKB("VmRSS"));
+  }
+  const std::string contents =
+      ASSERT_NO_ERRNO_AND_VALUE(GetContents("/proc/self/status"));
+  const auto status = ASSERT_NO_ERRNO_AND_VALUE(ParseProcStatus(contents));
+  const uint64_t hwm =
+      ASSERT_NO_ERRNO_AND_VALUE(ParseProcStatusKB(status, "VmHWM"));
+  const uint64_t rss =
+      ASSERT_NO_ERRNO_AND_VALUE(ParseProcStatusKB(status, "VmRSS"));
+  EXPECT_GT(rss_mapped, rss + kMappingKB / 2);
+  EXPECT_GT(hwm, rss);
+}
+
+// A thread group leader that has exited while other threads run has no mm, so
+// its status has no Vm* lines.
+TEST(ProcPidStatusTest, ExitedLeaderOmitsVmLines) {
+  const auto rest = [] {
+    const std::string path = absl::StrCat("/proc/", getpid(), "/status");
+    ScopedThread reader([&path] {
+      // Poll until the leader is a zombie, then reopen status so the check does
+      // not observe an mm captured before the leader exited.
+      for (int i = 0; i < 1000; ++i) {
+        const PosixErrorOr<std::string> status = GetContents(path);
+        TEST_CHECK(status.ok());
+        if (absl::StrContains(status.ValueOrDie(), "State:\tZ")) {
+          const PosixErrorOr<std::string> fresh = GetContents(path);
+          TEST_CHECK(fresh.ok());
+          TEST_CHECK(absl::StrContains(fresh.ValueOrDie(), "State:\tZ"));
+          TEST_CHECK(!absl::StrContains(fresh.ValueOrDie(), "\nVm"));
+          _exit(0);
+        }
+        absl::SleepFor(absl::Milliseconds(10));
+      }
+      _exit(1);
+    });
+    syscall(SYS_exit, 0);
+  };
+  EXPECT_THAT(InForkedProcess(rest), IsPosixErrorOkAndHolds(0));
 }
 
 // Parse an array of NUL-terminated char* arrays, returning a vector of

@@ -42,7 +42,6 @@ genrule(
         ":syscallmd",
         "//website/blog:posts",
         "//website/cmd/server",
-        "@google_root_pem//file",
     ],
     outs = ["files.tgz"],
     cmd = "set -x; " +
@@ -66,8 +65,6 @@ genrule(
           "ruby /checks.rb " +
           "/output && " +
           "cp $(location //website/cmd/server) $$T/output/server && " +
-          "mkdir -p $$T/output/etc/ssl && " +
-          "cp $(location @google_root_pem//file) $$T/output/etc/ssl/cert.pem && " +
           "tar -zcf $@ -C $$T/output . && " +
           "rm -rf $$T",
     tags = [
@@ -180,7 +177,6 @@ docs(
         "//g3doc/user_guide:systemd",
         "//g3doc/user_guide:tpu",
         "//g3doc/user_guide/containerd:configuration",
-        "//g3doc/user_guide/containerd:containerd_11",
         "//g3doc/user_guide/containerd:crio",
         "//g3doc/user_guide/containerd:quick_start",
         "//g3doc/user_guide/personalities:bwrap",

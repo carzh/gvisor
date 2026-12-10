@@ -26,6 +26,10 @@ import (
 
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"golang.org/x/sys/unix"
+
+	controlserver "gvisor.dev/gvisor/pkg/control/server"
+	"gvisor.dev/gvisor/pkg/urpc"
+	"gvisor.dev/gvisor/runsc/boot/sentryapi"
 	"gvisor.dev/gvisor/runsc/cgroup"
 	"gvisor.dev/gvisor/runsc/config"
 	"gvisor.dev/gvisor/runsc/specutils"
@@ -661,22 +665,27 @@ func TestSentryGODEBUG(t *testing.T) {
 		{
 			name: "default",
 			conf: config.Config{Platform: "systrap"},
-			want: []string{"containermaxprocs=0", "memprofilerate=0"},
+			want: []string{"containermaxprocs=0", "madvdontneed=0", "memprofilerate=0"},
 		},
 		{
 			name: "profile",
 			conf: config.Config{Platform: "systrap", ProfileEnable: true},
-			want: []string{"containermaxprocs=0"},
+			want: []string{"containermaxprocs=0", "madvdontneed=0"},
+		},
+		{
+			name: "all heap allocations",
+			conf: config.Config{Platform: "systrap", ProfileEnable: true, ProfileHeapRate: 1},
+			want: []string{"containermaxprocs=0", "madvdontneed=0", "memprofilerate=1"},
 		},
 		{
 			name: "kvm",
 			conf: config.Config{Platform: "kvm"},
-			want: []string{"containermaxprocs=0", "asyncpreemptoff=1", "memprofilerate=0"},
+			want: []string{"containermaxprocs=0", "madvdontneed=0", "asyncpreemptoff=1", "memprofilerate=0"},
 		},
 		{
 			name: "plugin network with profile",
 			conf: config.Config{Platform: "systrap", Network: config.NetworkPlugin, ProfileEnable: true},
-			want: []string{"containermaxprocs=0", "cgocheck=0"},
+			want: []string{"containermaxprocs=0", "madvdontneed=0", "cgocheck=0"},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -684,5 +693,65 @@ func TestSentryGODEBUG(t *testing.T) {
 				t.Errorf("sentryGODEBUG() = %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+func (cm *containerManager) Mount(args *sentryapi.MountArgs, _ *struct{}) error {
+	defer args.Close()
+	cm.mountFiles <- len(args.Files)
+	return nil
+}
+
+// TestMountDirectory checks that runsc sends a regular file to the sandbox
+// control server, and refuses to send a directory.
+func TestMountDirectory(t *testing.T) {
+	socketPath := filepath.Join(t.TempDir(), "control.sock")
+	server, err := controlserver.Create(socketPath)
+	if err != nil {
+		t.Fatalf("controlserver.Create(%q) failed: %v", socketPath, err)
+	}
+	t.Cleanup(func() { server.Stop(0) })
+	mountFiles := make(chan int, 2)
+	server.Register(&containerManager{mountFiles: mountFiles})
+	server.StartServing()
+	s := &Sandbox{ControlSocketPath: socketPath}
+
+	image := filepath.Join(t.TempDir(), "image")
+	if err := os.WriteFile(image, nil, 0644); err != nil {
+		t.Fatalf("os.WriteFile(%q) failed: %v", image, err)
+	}
+	if err := s.Mount("cid", "erofs", image, "/mnt"); err != nil {
+		t.Fatalf("Mount(%q) failed: %v", image, err)
+	}
+	select {
+	case n := <-mountFiles:
+		if n != 1 {
+			t.Errorf("control server got %d files for Mount(%q), want 1", n, image)
+		}
+	default:
+		t.Errorf("control server got no Mount call for %q", image)
+	}
+
+	dir := t.TempDir()
+	err = s.Mount("cid", "erofs", dir, "/mnt")
+	if want := "not a regular file"; err == nil || !strings.Contains(err.Error(), want) {
+		t.Errorf("Mount(%q) = %v, want an error containing %q", dir, err, want)
+	}
+	// Mount refuses the directory before the control client does, so send
+	// one to the control client directly.
+	dirFile, err := os.Open(dir)
+	if err != nil {
+		t.Fatalf("os.Open(%q) failed: %v", dir, err)
+	}
+	defer dirFile.Close()
+	args := sentryapi.MountArgs{ContainerID: "cid", Source: dir, Destination: "/mnt", FsType: "erofs", FilePayload: urpc.FilePayload{Files: []*os.File{dirFile}}}
+	err = s.call(sentryapi.ContMgrMount, &args, nil)
+	if want := "cannot pass directory"; err == nil || !strings.Contains(err.Error(), want) {
+		t.Errorf("control call with directory %q = %v, want an error containing %q", dir, err, want)
+	}
+	select {
+	case n := <-mountFiles:
+		t.Errorf("control server got a Mount call with %d files for directory %q, want none", n, dir)
+	default:
 	}
 }

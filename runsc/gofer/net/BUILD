@@ -9,6 +9,7 @@ go_library(
     name = "net",
     srcs = [
         "netgofer.go",
+        "passt.go",
     ],
     visibility = [
         "//:__pkg__",
@@ -44,6 +45,7 @@ go_test(
     size = "small",
     srcs = [
         "netgofer_test.go",
+        "passt_test.go",
     ],
     embed = [":net"],
     pure = True,
@@ -62,6 +64,7 @@ go_test(
         "//runsc/config",
         "//runsc/flag",
         "//runsc/gofer/net/egressfilter",
+        "//runsc/gofer/net/filter",
         "@com_github_google_subcommands//:go_default_library",
         "@org_golang_x_sys//unix:go_default_library",
     ],

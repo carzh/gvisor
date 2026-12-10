@@ -12,6 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# Run 4x HOST_CPUS worth of parallel jobs.
+build --jobs=HOST_CPUS*4
+
 # Ensure a strong hash function.
 startup --host_jvm_args=-Dbazel.DigestFunction=SHA256
 
@@ -26,6 +29,11 @@ build --@rules_python//python/config_settings:bootstrap_impl=script
 # com_google_protobuf is compiled with a few warnings.
 build --cxxopt=-std=c++17 --cxxopt=-Wno-error=maybe-uninitialized
 build --host_cxxopt=-std=c++17 --host_cxxopt=-Wno-error=maybe-uninitialized
+
+# Build C/C++ sources in the main repository (labels that start with "//")
+# without C++ exceptions. External dependencies keep their own flags.
+build --per_file_copt=^//@-fno-exceptions
+build --host_per_file_copt=^//@-fno-exceptions
 
 # Libraries such as GoogleTest export third-party headers through cc_library's
 # includes attribute. Treat those directories as system headers so that a
@@ -54,6 +62,9 @@ build --build_tag_filters=-nogo
 
 # Select the ordinary syscall tests used by public CI.
 test:syscalls-amd64 --test_tag_filters=-allsave,-runsc_slimvm
+# Select the AMD64 syscall tests run under lockdep (gVisor platforms only,
+# excluding save/restore and nogotsan tests).
+test:syscalls-amd64-lockdep --test_tag_filters=-allsave,-runsc_slimvm,-nogotsan
 test:syscalls-arm64 --test_tag_filters=-allsave,runsc_ptrace,runsc_systrap
 # ARM64 binaries support both 4K and 64K pages, so 64K page hosts run the same
 # binaries as 4K page hosts; only the selected platforms differ.

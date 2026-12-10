@@ -32,10 +32,6 @@ their processes after committing a checkpoint.)
 > Note: All top-level runsc flags needed when calling run must be provided to
 > checkpoint if `--leave-running` is used.
 
-> Note: `--leave-running` functions by causing an immediate restore so the
-> container, although will maintain its given container id, may have a different
-> process id.
-
 ```bash
 runsc checkpoint --image-path=<path> --leave-running <container id>
 ```
@@ -96,7 +92,10 @@ filesystem containing the pages file supports it. `--direct-io=on` always uses
 `O_DIRECT` and `--direct-io=off` always reads through the page cache.
 
 `runsc checkpoint --direct` likewise uses `O_DIRECT` when writing the pages
-file.
+file. The sandbox must start with the `--checkpointable=directio` runsc flag for
+that. The seccomp filter of the sandbox allows the Linux AIO system calls only
+with this flag. The same applies to `runsc fscheckpoint --direct` and to the
+`direct` checkpoint annotations.
 
 ### Background Restore
 
@@ -213,7 +212,7 @@ different set of CPU features.
 
 CPU features in the annotation should be comma-separated. A comprehensive list
 of all supported CPU features can be found
-[here](https://github.com/google/gvisor/blob/61f4c77225e1f5128cad8982f3af0d4278494bd4/pkg/cpuid/features_amd64.go#L457).
+[here](https://github.com/gvisor/gvisor/blob/61f4c77225e1f5128cad8982f3af0d4278494bd4/pkg/cpuid/features_amd64.go#L457).
 
 The runsc command `runsc cpu-features` lists all CPU features on the current
 machine.
@@ -272,9 +271,9 @@ checkpoint at a specific, self-determined point (for example, after warming up a
 cache or finishing initialization) and for applications that need to react to
 being restored.
 
-This functionality is configured entirely through OCI runtime spec
+This functionality is configured through OCI runtime spec
 **annotations** and is exposed to the workload through files under
-`/proc/gvisor/`. No new `runsc` flags are involved.
+`/proc/gvisor/`.
 
 ### Enabling and Configuration
 

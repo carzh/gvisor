@@ -54,8 +54,10 @@ import (
 // limitMax is the value for max.descendants and max.depth that indicates no limit.
 const limitMax = -1
 
-// cgroup is a cgroup2 directory inode.
+// cgroup is a cgroup2 directory inode. A parent and its children share the
+// same filesystem and tree mutex.
 //
+// +checklocksalias:parent.fs.treeMu=fs.treeMu
 // +stateify savable
 type cgroup struct {
 	kernfs.InodeAttrs
@@ -198,7 +200,7 @@ func (c *cgroup) init(ctx context.Context) {
 
 	arr := new(ctrlSet)
 	for i := firstController; i < numControllers; i++ {
-		if c.parent.subtreeCtrls[i] { // +checklocksforce: c.fs.treeMu is locked
+		if c.parent.subtreeCtrls[i] {
 			ctrl := c.newController(i)
 			c.ctrls[i] = ctrl
 			c.populateInterfaceFiles(ctx, ctrl)
@@ -555,14 +557,14 @@ func (c *cgroup) rebuildCtrlsLocked(ctx context.Context, cTypes []kernel.Cgroup2
 	}
 
 	for _, cType := range cTypes {
-		if c.parent.subtreeCtrls[cType] && c.ctrls[cType] == nil { // +checklocksforce: c.fs.treeMu is locked
+		if c.parent.subtreeCtrls[cType] && c.ctrls[cType] == nil {
 			ctrl := c.newController(cType)
 			c.ctrls[cType] = ctrl
 			c.populateInterfaceFiles(ctx, ctrl)
 			if newPids, ok := ctrl.(*pids); ok {
 				c.chargePidsForExistingTasksLocked(newPids)
 			}
-		} else if !c.parent.subtreeCtrls[cType] && c.ctrls[cType] != nil { // +checklocksforce: c.fs.treeMu is locked
+		} else if !c.parent.subtreeCtrls[cType] && c.ctrls[cType] != nil {
 			ctrl := c.ctrls[cType]
 			c.ctrls[cType] = nil
 			c.removeInterfaceFiles(ctx, ctrl)
@@ -706,13 +708,20 @@ func (c *cgroup) CanEnter(ctx context.Context, t *kernel.Task) (func(), func(), 
 	return rollback, commit, nil
 }
 
-// Exit is called when a task dies.
-func (c *cgroup) Exit(ctx context.Context, t *kernel.Task) {
-	c.fs.tasksMu.Lock()
+// removeTaskLocked removes a task and updates the populated state.
+//
+// +checklocks:c.fs.tasksMu
+func (c *cgroup) removeTaskLocked(ctx context.Context, t *kernel.Task) {
 	delete(c.tasks, t)
 	if c.tasksCount.Add(-1) == 0 {
 		c.updatePopulated(ctx, false)
 	}
+}
+
+// Exit is called when a task dies.
+func (c *cgroup) Exit(ctx context.Context, t *kernel.Task) {
+	c.fs.tasksMu.Lock()
+	c.removeTaskLocked(ctx, t)
 	// Retract any credit t still holds -- it may die unparked (e.g.
 	// SIGKILLed while frozen) and nothing else would resolve it.
 	// Applied inline: Exit() already holds fs.tasksMu.
@@ -817,10 +826,8 @@ func (c *cgroup) attach(ctx context.Context, actx *attachCtx) {
 			panic("cgroup tree inconsistency: task has no cgroup2 node")
 		}
 
-		delete(oldNode.tasks, t)             // +checklocksforce: c.fs.tasksMu is locked
-		if oldNode.tasksCount.Add(-1) == 0 { // +checklocksforce: c.fs.tasksMu is locked
-			oldNode.updatePopulated(ctx, false) // +checklocksforce: c.fs.tasksMu is locked
-		}
+		// Both cgroups belong to the kernel's singleton cgroup2 filesystem.
+		oldNode.removeTaskLocked(ctx, t) // +checklocksignore: oldNode.fs.tasksMu aliases c.fs.tasksMu.
 
 		c.tasks[t] = struct{}{}
 		if c.tasksCount.Add(1) == 1 {
@@ -982,7 +989,7 @@ func (c *cgroup) KillSeq() uint64 {
 // +checklocksread:c.fs.treeMu
 func (c *cgroup) isControllerAvailableLocked(i kernel.Cgroup2Ctrl) bool {
 	if c.parent != nil {
-		return c.parent.subtreeCtrls[i] // +checklocksforce: c.fs.treeMu is locked
+		return c.parent.subtreeCtrls[i]
 	}
 	return c.ctrls[i] != nil
 }

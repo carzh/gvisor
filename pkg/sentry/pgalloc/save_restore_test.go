@@ -49,22 +49,25 @@ func openSaveTestFile(tb testing.TB, dir string) *os.File {
 	return file
 }
 
-// newSaveTestMemoryFile returns a MemoryFile backed by a file in dir, or by a
-// memfd if dir is empty.
-func newSaveTestMemoryFile(t *testing.T, dir string, diskBacked bool) *MemoryFile {
+func newSaveTestMemoryFileWithOpts(t *testing.T, dir string, opts MemoryFileOpts) *MemoryFile {
 	t.Helper()
 	file := openSaveTestFile(t, dir)
-	f, err := NewMemoryFile(file, MemoryFileOpts{
-		DelayedEviction:         DelayedEvictionDisabled,
-		DisableMemoryAccounting: true,
-		DiskBackedFile:          diskBacked,
-	})
+	opts.DelayedEviction = DelayedEvictionDisabled
+	opts.DisableMemoryAccounting = true
+	f, err := NewMemoryFile(file, opts)
 	if err != nil {
 		file.Close()
 		t.Fatalf("NewMemoryFile: %v", err)
 	}
 	t.Cleanup(f.Destroy)
 	return f
+}
+
+// newSaveTestMemoryFile returns a MemoryFile backed by a file in dir, or by a
+// memfd if dir is empty.
+func newSaveTestMemoryFile(t *testing.T, dir string, diskBacked bool) *MemoryFile {
+	t.Helper()
+	return newSaveTestMemoryFileWithOpts(t, dir, MemoryFileOpts{DiskBackedFile: diskBacked})
 }
 
 func allocateSaveTestPages(t *testing.T, f *MemoryFile) memmap.FileRange {
@@ -140,6 +143,18 @@ func TestHostFileDataSeeker(t *testing.T) {
 	if d := pipeMemFile.newHostFileDataSeeker(); d != nil {
 		t.Errorf("newHostFileDataSeeker returned %v for a closed file, want nil", d)
 	}
+
+	noSeekMemFile := newSaveTestMemoryFileWithOpts(t, "", MemoryFileOpts{DisableSeekData: true})
+	if d := noSeekMemFile.newHostFileDataSeeker(); d != nil {
+		t.Errorf("newHostFileDataSeeker() = %v, want nil when DisableSeekData is true", d)
+	}
+	noSeekDiskMemFile := newSaveTestMemoryFileWithOpts(t, "", MemoryFileOpts{
+		DiskBackedFile:  true,
+		DisableSeekData: true,
+	})
+	if d := noSeekDiskMemFile.newHostFileDataSeeker(); d != nil {
+		t.Errorf("newHostFileDataSeeker() = %v, want nil for disk-backed file when DisableSeekData is true", d)
+	}
 }
 
 func TestUnaccountedUsage(t *testing.T) {
@@ -201,12 +216,14 @@ func TestUnaccountedUsage(t *testing.T) {
 
 func TestSaveToPreservesContents(t *testing.T) {
 	for _, tc := range []struct {
-		name          string
-		diskBacked    bool
-		exclude       bool
-		wantCommitted uint64
+		name            string
+		diskBacked      bool
+		disableSeekData bool
+		exclude         bool
+		wantCommitted   uint64
 	}{
 		{name: "memfd", wantCommitted: 3 * uint64(hostarch.PageSize)},
+		{name: "memfd_without_seek_data", disableSeekData: true, wantCommitted: 3 * uint64(hostarch.PageSize)},
 		{name: "memfd excluding committed zero pages", exclude: true, wantCommitted: 2 * uint64(hostarch.PageSize)},
 		{name: "disk-backed", diskBacked: true, wantCommitted: 3 * uint64(hostarch.PageSize)},
 	} {
@@ -215,7 +232,10 @@ func TestSaveToPreservesContents(t *testing.T) {
 			if tc.diskBacked {
 				dir = t.TempDir()
 			}
-			f := newSaveTestMemoryFile(t, dir, tc.diskBacked)
+			f := newSaveTestMemoryFileWithOpts(t, dir, MemoryFileOpts{
+				DiskBackedFile:  tc.diskBacked,
+				DisableSeekData: tc.disableSeekData,
+			})
 			fr := allocateSaveTestPages(t, f)
 			pwritePage(t, f, fr, 2, 1)
 			pwritePage(t, f, fr, 13, 2)
@@ -348,13 +368,15 @@ func TestSaveToExitAfterSaving(t *testing.T) {
 	for _, tc := range []struct {
 		name            string
 		exitAfterSaving bool
+		disableSeekData bool
 		wantDecommitted bool
 	}{
 		{name: "resume", wantDecommitted: true},
 		{name: "exit after saving", exitAfterSaving: true},
+		{name: "exit_after_saving_without_seek_data", exitAfterSaving: true, disableSeekData: true, wantDecommitted: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f := newSaveTestMemoryFile(t, "", false)
+			f := newSaveTestMemoryFileWithOpts(t, "", MemoryFileOpts{DisableSeekData: tc.disableSeekData})
 			fr := allocateSaveTestPages(t, f)
 			pwritePage(t, f, fr, 2, 1)
 			pwritePage(t, f, fr, 5, 0)
@@ -540,5 +562,141 @@ func TestAsyncLoadShortRead(t *testing.T) {
 	}
 	if !dst.HasUniqueRef(fr) {
 		t.Error("page loader still holds a reference after reporting EIO")
+	}
+}
+
+type blockingPageReader struct {
+	stateio.AsyncReader
+	started chan struct{}
+	release chan struct{}
+}
+
+func (r *blockingPageReader) Wait(cs []stateio.Completion, minCompletions int) ([]stateio.Completion, error) {
+	select {
+	case r.started <- struct{}{}:
+	default:
+	}
+	<-r.release
+	return r.AsyncReader.Wait(cs, minCompletions)
+}
+
+func TestSharedBytesDiscountsAsyncLoadTempRef(t *testing.T) {
+	page := uint64(hostarch.PageSize)
+	src := newSaveTestMemoryFile(t, "", false)
+	fr := allocateSaveTestPages(t, src)
+	// Leave page 0 and pages 3..15 uncommitted so only pages 1..2 receive
+	// background restore reads with temporary references.
+	pwritePage(t, src, fr, 1, 1)
+	pwritePage(t, src, fr, 2, 2)
+	meta, pages := saveTestPageFiles(t, src, false)
+
+	dst := newSaveTestMemoryFile(t, "", false)
+	reader := &blockingPageReader{
+		AsyncReader: stateio.NewIOReader(bytes.NewReader(pages), 2*page, 1, 1),
+		started:     make(chan struct{}, 1),
+		release:     make(chan struct{}),
+	}
+	released := false
+	releaseOnce := func() {
+		if !released {
+			released = true
+			close(reader.release)
+		}
+	}
+
+	done := make(chan error, 1)
+	loader, err := StartAsyncPagesFileLoad(reader, func(err error) { done <- err }, nil, AsyncPagesFileLoadOpts{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	loaderWaited := false
+	t.Cleanup(func() {
+		releaseOnce()
+		loader.MemoryFilesDone()
+		if !loaderWaited {
+			<-done
+		}
+	})
+
+	if err := dst.LoadFrom(t.Context(), bytes.NewReader(meta), &LoadOpts{PagesFile: loader}); err != nil {
+		t.Fatal(err)
+	}
+	loader.MemoryFilesDone()
+	t.Cleanup(func() { dst.DecRef(fr) })
+
+	<-reader.started
+	loadedFR := memmap.FileRange{Start: fr.Start + page, End: fr.Start + 3*page}
+	if dst.HasUniqueRef(loadedFR) {
+		t.Error("HasUniqueRef returned true while async page load holds temporary reference")
+	}
+	if shared, pss := dst.SharedBytes(fr); shared != 0 || pss != 0 {
+		t.Errorf("SharedBytes with sole mapper and in-flight load: got (%d, %d), want (0, 0)", shared, pss)
+	}
+
+	// Build a single merged unfree segment [0, 4*page) with refs=2 straddling
+	// asyncLoadTempRefs [page, 3*page): pages 0 and 3 have 2 real refs, while
+	// pages 1..2 have 1 real ref plus the loader's temporary ref.
+	page0FR := memmap.FileRange{Start: fr.Start, End: fr.Start + page}
+	page3FR := memmap.FileRange{Start: fr.Start + 3*page, End: fr.Start + 4*page}
+	dst.IncRef(page0FR, 0)
+	dst.IncRef(page3FR, 0)
+	page0Refs, page3Refs := 1, 1
+	t.Cleanup(func() {
+		for range page0Refs {
+			dst.DecRef(page0FR)
+		}
+		for range page3Refs {
+			dst.DecRef(page3FR)
+		}
+	})
+	wantShared2 := 2 * page
+	wantPSS2 := 2 * (page << PSSShift / 2)
+	if shared, pss := dst.SharedBytes(fr); shared != wantShared2 || pss != wantPSS2 {
+		t.Errorf("SharedBytes with merged refs=2 segment straddling tempRef: got (%d, %d), want (%d, %d)", shared, pss, wantShared2, wantPSS2)
+	}
+
+	// Raise [0, 4*page) to a single merged unfree segment with refs=3: pages 0
+	// and 3 have 3 real refs, while pages 1..2 have 2 real refs plus tempRef.
+	dst.IncRef(page0FR, 0)
+	page0Refs++
+	dst.IncRef(page3FR, 0)
+	page3Refs++
+	dst.IncRef(loadedFR, 0)
+	loadedExtraRef := true
+	t.Cleanup(func() {
+		if loadedExtraRef {
+			dst.DecRef(loadedFR)
+		}
+	})
+	wantShared3 := 4 * page
+	wantPSS3 := 2*(page<<PSSShift/3) + 2*(page<<PSSShift/2)
+	if shared, pss := dst.SharedBytes(fr); shared != wantShared3 || pss != wantPSS3 {
+		t.Errorf("SharedBytes with merged refs=3 segment straddling tempRef: got (%d, %d), want (%d, %d)", shared, pss, wantShared3, wantPSS3)
+	}
+
+	releaseOnce()
+	loaderWaited = true
+	if loadErr := <-done; loadErr != nil {
+		t.Fatalf("async page load: %v", loadErr)
+	}
+	if shared, pss := dst.SharedBytes(fr); shared != wantShared3 || pss != wantPSS3 {
+		t.Errorf("SharedBytes after load completed: got (%d, %d), want (%d, %d)", shared, pss, wantShared3, wantPSS3)
+	}
+
+	dst.DecRef(loadedFR)
+	loadedExtraRef = false
+	for range page0Refs {
+		dst.DecRef(page0FR)
+	}
+	page0Refs = 0
+	for range page3Refs {
+		dst.DecRef(page3FR)
+	}
+	page3Refs = 0
+	if !dst.HasUniqueRef(fr) {
+		t.Error("HasUniqueRef returned false after dropping extra references and completing load")
+	}
+	if shared, pss := dst.SharedBytes(fr); shared != 0 || pss != 0 {
+		t.Errorf("SharedBytes after dropping extra references: got (%d, %d), want (0, 0)", shared, pss)
 	}
 }

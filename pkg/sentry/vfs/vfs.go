@@ -18,11 +18,11 @@
 //
 //	EpollInstance.interestMu
 //		FileDescription.epollMu
-//		  Locks acquired by FilesystemImpl/DentryImpl/FileDescriptionImpl methods (except FilesystemImpl.PrependPath, FilesystemImpl.IsDescendant, DentryImpl.InotifyWithParent)
+//		  Locks acquired by FilesystemImpl/DentryImpl/FileDescriptionImpl methods (except FilesystemImpl.PrependPath, FilesystemImpl.IsDescendant, FilesystemImpl.WalkAncestors, DentryImpl.InotifyWithParent)
 //		    VirtualFilesystem.mountMu
 //		      Dentry.mu
 //		        Locks acquired by FilesystemImpls between Prepare{Delete,Rename}Dentry and Commit{Delete,Rename*}Dentry
-//		          Locks acquired by FilesystemImpl.PrependPath, FilesystemImpl.IsDescendant, DentryImpl.InotifyWithParent (typically genericfstree.Filesystem.ancestryMu)
+//		          Locks acquired by FilesystemImpl.PrependPath, FilesystemImpl.IsDescendant, FilesystemImpl.WalkAncestors, DentryImpl.InotifyWithParent (typically genericfstree.Filesystem.ancestryMu)
 //		      VirtualFilesystem.filesystemsMu
 //		    fdnotifier.notifier.mu
 //		      EpollInstance.readyMu
@@ -39,6 +39,7 @@ package vfs
 import (
 	"fmt"
 	"path"
+	"strings"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/atomicbitops"
@@ -219,7 +220,7 @@ func (vfs *VirtualFilesystem) Init(ctx context.Context) error {
 	}
 	anonfs.vfsfs.Init(vfs, &anonFilesystemType{}, &anonfs)
 	defer anonfs.vfsfs.DecRef(ctx)
-	anonMount := vfs.NewDisconnectedMount(&anonfs.vfsfs, nil, &MountOptions{})
+	anonMount := vfs.NewDisconnectedMount(&anonfs.vfsfs, nil, &MountOptions{Internal: true})
 	vfs.anonMount = anonMount
 
 	return nil
@@ -393,8 +394,14 @@ func (vfs *VirtualFilesystem) LinkAt(ctx context.Context, creds *auth.Credential
 		if err := vfs.maybeBlockOnMountPromise(ctx, rp); err != nil {
 			return err
 		}
+		if err := rp.checkLandlockGate(LandlockOpLink, landlockMakeAccessFS); err != nil {
+			oldVD.DecRef(ctx)
+			return err
+		}
+		rp.flags &^= rpflagsLandlockChecked
 		err := rp.mount.fs.impl.LinkAt(ctx, rp, oldVD)
 		if err == nil {
+			rp.warnIfLandlockUnchecked(ctx, "LinkAt")
 			oldVD.DecRef(ctx)
 			return nil
 		}
@@ -439,8 +446,13 @@ func (vfs *VirtualFilesystem) MkdirAt(ctx context.Context, creds *auth.Credentia
 		if err := vfs.maybeBlockOnMountPromise(ctx, rp); err != nil {
 			return err
 		}
+		if err := rp.checkLandlockGate(LandlockOpMkdir, linux.LANDLOCK_ACCESS_FS_MAKE_DIR); err != nil {
+			return err
+		}
+		rp.flags &^= rpflagsLandlockChecked
 		err := rp.mount.fs.impl.MkdirAt(ctx, rp, *opts)
 		if err == nil {
+			rp.warnIfLandlockUnchecked(ctx, "MkdirAt")
 			return nil
 		}
 		if checkInvariants {
@@ -456,6 +468,11 @@ func (vfs *VirtualFilesystem) MkdirAt(ctx context.Context, creds *auth.Credentia
 
 // MknodAt creates a file of the given mode at the given path. It returns an
 // error from the linuxerr package.
+//
+// The caller checks CheckMknodCapability for creds without a Landlock domain.
+// For creds with a domain, the FilesystemImpl checks it, in
+// ResolvingPath.CheckLandlockMknod; MknodAt fails with EPERM, without calling
+// a FilesystemImpl that makes no such check, if creds lack the capability.
 func (vfs *VirtualFilesystem) MknodAt(ctx context.Context, creds *auth.Credentials, pop *PathOperation, opts *MknodOptions) error {
 	if pop.scoped() {
 		// This method does not support scoped path resolution.
@@ -475,14 +492,31 @@ func (vfs *VirtualFilesystem) MknodAt(ctx context.Context, creds *auth.Credentia
 		return linuxerr.EINVAL
 	}
 
+	// capErr is the capability error of a caller with a Landlock domain, which
+	// the FilesystemImpl reports in ResolvingPath.CheckLandlockMknod.
+	var capErr error
+	if LandlockDomainOf(creds) != nil {
+		capErr = CheckMknodCapability(creds, opts)
+	}
 	rp := vfs.getResolvingPath(creds, pop)
 	defer rp.Release(ctx)
 	for {
 		if err := vfs.maybeBlockOnMountPromise(ctx, rp); err != nil {
 			return err
 		}
+		if err := rp.checkLandlockGate(LandlockOpMknod, landlockAccessFSForCreate(LandlockFileType(opts.Mode, opts.DevMajor, opts.DevMinor))); err != nil {
+			return err
+		}
+		if capErr != nil && !rp.landlockChecksOp(LandlockOpMknod) {
+			return capErr
+		}
+		rp.flags &^= rpflagsLandlockChecked
 		err := rp.mount.fs.impl.MknodAt(ctx, rp, *opts)
 		if err == nil {
+			rp.warnIfLandlockUnchecked(ctx, "MknodAt")
+			if capErr != nil {
+				rp.warnLandlock(ctx, fmt.Sprintf("%T.MknodAt created a file without the caller's capability: %v", rp.mount.fs.impl, capErr))
+			}
 			return nil
 		}
 		if checkInvariants {
@@ -498,6 +532,11 @@ func (vfs *VirtualFilesystem) MknodAt(ctx context.Context, creds *auth.Credentia
 
 // OpenAt returns a FileDescription providing access to the file at the given
 // path. A reference is taken on the returned FileDescription.
+//
+// If creds have a Landlock domain, OpenAt fails with EACCES, and closes the
+// new file, when the FilesystemImpl opens a file without checking the open
+// against the domain (see ResolvingPath.CheckLandlockOpen and
+// ResolvingPath.CheckLandlockCreateOpen).
 func (vfs *VirtualFilesystem) OpenAt(ctx context.Context, creds *auth.Credentials, pop *PathOperation, opts *OpenOptions) (*FileDescription, error) {
 	fsmetric.Opens.Increment()
 
@@ -550,8 +589,17 @@ func (vfs *VirtualFilesystem) OpenAt(ctx context.Context, creds *auth.Credential
 		if err := vfs.maybeBlockOnMountPromise(ctx, rp); err != nil {
 			return nil, err
 		}
+		if err := rp.checkLandlockGate(LandlockOpOpen, landlockOpenAccessFS); err != nil {
+			return nil, err
+		}
+		rp.flags &^= rpflagsLandlockChecked
 		fd, err := rp.mount.fs.impl.OpenAt(ctx, rp, *opts)
 		if err == nil {
+			if rp.flags&rpflagsLandlockChecked == 0 && LandlockDomainOf(creds) != nil {
+				ctx.Warningf("%T.OpenAt opened a file without checking it against the caller's Landlock domain", rp.mount.fs.impl)
+				fd.DecRef(ctx)
+				return nil, linuxerr.EACCES
+			}
 			fdCleanup := cleanup.Make(func() {
 				fd.DecRef(ctx)
 			})
@@ -667,8 +715,14 @@ func (vfs *VirtualFilesystem) RenameAt(ctx context.Context, creds *auth.Credenti
 		if err := vfs.maybeBlockOnMountPromise(ctx, rp); err != nil {
 			return err
 		}
+		if err := rp.checkLandlockGate(LandlockOpRename, landlockMakeAccessFS|landlockRemoveAccessFS); err != nil {
+			oldParentVD.DecRef(ctx)
+			return err
+		}
+		rp.flags &^= rpflagsLandlockChecked
 		err := rp.mount.fs.impl.RenameAt(ctx, rp, oldParentVD, oldName, renameOpts)
 		if err == nil {
+			rp.warnIfLandlockUnchecked(ctx, "RenameAt")
 			oldParentVD.DecRef(ctx)
 			return nil
 		}
@@ -710,8 +764,13 @@ func (vfs *VirtualFilesystem) RmdirAt(ctx context.Context, creds *auth.Credentia
 		if err := vfs.maybeBlockOnMountPromise(ctx, rp); err != nil {
 			return err
 		}
+		if err := rp.checkLandlockGate(LandlockOpRmdir, linux.LANDLOCK_ACCESS_FS_REMOVE_DIR); err != nil {
+			return err
+		}
+		rp.flags &^= rpflagsLandlockChecked
 		err := rp.mount.fs.impl.RmdirAt(ctx, rp)
 		if err == nil {
+			rp.warnIfLandlockUnchecked(ctx, "RmdirAt")
 			return nil
 		}
 		if checkInvariants {
@@ -826,8 +885,13 @@ func (vfs *VirtualFilesystem) SymlinkAt(ctx context.Context, creds *auth.Credent
 		if err := vfs.maybeBlockOnMountPromise(ctx, rp); err != nil {
 			return err
 		}
+		if err := rp.checkLandlockGate(LandlockOpSymlink, linux.LANDLOCK_ACCESS_FS_MAKE_SYM); err != nil {
+			return err
+		}
+		rp.flags &^= rpflagsLandlockChecked
 		err := rp.mount.fs.impl.SymlinkAt(ctx, rp, target)
 		if err == nil {
+			rp.warnIfLandlockUnchecked(ctx, "SymlinkAt")
 			return nil
 		}
 		if checkInvariants {
@@ -867,8 +931,13 @@ func (vfs *VirtualFilesystem) UnlinkAt(ctx context.Context, creds *auth.Credenti
 		if err := vfs.maybeBlockOnMountPromise(ctx, rp); err != nil {
 			return err
 		}
+		if err := rp.checkLandlockGate(LandlockOpUnlink, linux.LANDLOCK_ACCESS_FS_REMOVE_FILE); err != nil {
+			return err
+		}
+		rp.flags &^= rpflagsLandlockChecked
 		err := rp.mount.fs.impl.UnlinkAt(ctx, rp)
 		if err == nil {
+			rp.warnIfLandlockUnchecked(ctx, "UnlinkAt")
 			return nil
 		}
 		if checkInvariants {
@@ -1108,6 +1177,9 @@ func (vfs *VirtualFilesystem) GetFilesystems() []*Filesystem {
 // MkdirAllAt recursively creates non-existent directories on the given path
 // (including the last component).
 func (vfs *VirtualFilesystem) MkdirAllAt(ctx context.Context, currentPath string, root VirtualDentry, creds *auth.Credentials, mkdirOpts *MkdirOptions, mustBeDir bool) error {
+	if len(currentPath) >= linux.PATH_MAX {
+		return linuxerr.ENAMETOOLONG
+	}
 	pop := &PathOperation{
 		Root:  root,
 		Start: root,
@@ -1136,11 +1208,20 @@ func (vfs *VirtualFilesystem) MkdirAllAt(ctx context.Context, currentPath string
 		return fmt.Errorf("stat failed for %q during directory creation: %w", currentPath, err)
 	}
 
-	// Recurse to ensure parent is created and then create the final directory.
-	if err := vfs.MkdirAllAt(ctx, path.Dir(currentPath), root, creds, mkdirOpts, true /* mustBeDir */); err != nil {
-		return err
+	// Like os.MkdirAll, split the parent without cleaning the path so that
+	// the filesystem resolves symlinks and ".." in traversal order.
+	parent := strings.TrimRight(currentPath, "/")
+	if i := strings.LastIndexByte(parent, '/'); i > 0 {
+		if err := vfs.MkdirAllAt(ctx, parent[:i], root, creds, mkdirOpts, true /* mustBeDir */); err != nil {
+			return err
+		}
 	}
 	if err := vfs.MkdirAt(ctx, creds, pop, mkdirOpts); err != nil {
+		// Parent traversal can create the final directory for paths ending
+		// in "/." or "/..". Recheck without following a final symlink.
+		if stat, statErr := vfs.StatAt(ctx, creds, pop, &StatOptions{Mask: linux.STATX_TYPE}); statErr == nil && stat.Mask&linux.STATX_TYPE != 0 && stat.Mode&linux.FileTypeMask == linux.ModeDirectory {
+			return nil
+		}
 		return fmt.Errorf("failed to create directory %q: %w", currentPath, err)
 	}
 	return nil
@@ -1217,6 +1298,42 @@ func (vfs *VirtualFilesystem) unlockMounts(ctx context.Context) {
 			rc.DecRef(ctx)
 		}
 	}
+}
+
+// DeferredDecRefs holds references that the holder drops after it releases
+// its filesystem locks. Dropping the last reference on a Mount or Dentry may
+// acquire filesystem locks, so code that may hold such locks hands references
+// to a DeferredDecRefs instead of dropping them.
+//
+// The zero value of DeferredDecRefs is empty.
+type DeferredDecRefs struct {
+	refs []refs.RefCounter
+}
+
+// add hands one reference on rc to d.
+func (d *DeferredDecRefs) add(rc refs.RefCounter) {
+	d.refs = append(d.refs, rc)
+}
+
+// decRef hands one reference on rc to d. If d is nil, decRef drops the
+// reference at once.
+func (d *DeferredDecRefs) decRef(ctx context.Context, rc refs.RefCounter) {
+	if d == nil {
+		rc.DecRef(ctx)
+		return
+	}
+	d.add(rc)
+}
+
+// Release drops all references held by d.
+//
+// Preconditions: The caller holds no filesystem locks.
+func (d *DeferredDecRefs) Release(ctx context.Context) {
+	for i, rc := range d.refs {
+		rc.DecRef(ctx)
+		d.refs[i] = nil
+	}
+	d.refs = d.refs[:0]
 }
 
 // A VirtualDentry represents a node in a VFS tree, by combining a Dentry
