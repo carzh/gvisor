@@ -150,10 +150,20 @@ func TestFromFlags(t *testing.T) {
 	if c.Netgofer != NetgoferModeProxyLoopback || !c.Netgofer.Enabled() || !c.Netgofer.AllowLoopback() {
 		t.Errorf("Netgofer=%v Enabled()=%v AllowLoopback()=%v, want NetgoferModeProxyLoopback, true, true", c.Netgofer, c.Netgofer.Enabled(), c.Netgofer.AllowLoopback())
 	}
-	if err := testFlags.Lookup("netgofer").Value.Set("off"); err != nil {
+	if err := testFlags.Lookup("netgofer").Value.Set("proxy"); err != nil {
 		t.Fatal(err)
 	}
 	if err := testFlags.Lookup("passt-binary").Value.Set("/usr/bin/passt"); err != nil {
+		t.Fatal(err)
+	}
+	c, err = NewFromFlags(testFlags)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "/usr/bin/passt"; c.PasstBinary != want || c.Netgofer != NetgoferModeProxy {
+		t.Errorf("PasstBinary=%q Netgofer=%v, want %q and %v", c.PasstBinary, c.Netgofer, want, NetgoferModeProxy)
+	}
+	if err := testFlags.Lookup("netgofer").Value.Set("off"); err != nil {
 		t.Fatal(err)
 	}
 	c, err = NewFromFlags(testFlags)
