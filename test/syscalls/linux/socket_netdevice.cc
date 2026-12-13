@@ -581,6 +581,7 @@ TEST(NetdeviceTest, SetInterfaceFlagsMulticast) {
   struct pollfd pfd = {.fd = nlsk.get(), .events = POLLIN};
   ASSERT_THAT(RetryEINTR(poll)(&pfd, 1, 1000), SyscallSucceedsWithValue(1));
   bool notified = false;
+  unsigned int change = 0;
   ASSERT_NO_ERRNO(NetlinkResponse(
       nlsk,
       [&](const struct nlmsghdr* hdr) {
@@ -593,10 +594,13 @@ TEST(NetdeviceTest, SetInterfaceFlagsMulticast) {
             (msg->ifi_flags & (IFF_UP | IFF_MULTICAST)) ==
                 (IFF_UP | IFF_MULTICAST)) {
           notified = true;
+          change = msg->ifi_change;
         }
       },
       /*expect_nlmsgerr=*/false));
   EXPECT_TRUE(notified);
+  // ifi_change holds the flags that changed.
+  EXPECT_EQ(change, static_cast<unsigned int>(IFF_MULTICAST));
 
   // Writing the same flags again changes nothing and is not announced.
   ASSERT_THAT(ioctl(sock.get(), SIOCSIFFLAGS, &ifr), SyscallSucceeds());
