@@ -15,6 +15,7 @@
 package cmd
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -39,6 +40,7 @@ import (
 	"gvisor.dev/gvisor/runsc/console"
 	"gvisor.dev/gvisor/runsc/container"
 	"gvisor.dev/gvisor/runsc/flag"
+	"gvisor.dev/gvisor/runsc/gofer/net/egressfilter"
 	"gvisor.dev/gvisor/runsc/sandbox"
 	"gvisor.dev/gvisor/runsc/specutils"
 )
@@ -258,7 +260,7 @@ func (c *Do) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcommand
 	if conf.Network == config.NetworkNone {
 		addNamespace(spec, specs.LinuxNamespace{Type: specs.NetworkNamespace})
 	} else if conf.Rootless {
-		clean, err := c.setupRootlessNet(conf, spec, sandbox.ResolvePasstBinary, readHostResolvConf)
+		clean, err := c.setupRootlessNet(conf, spec, sandbox.ResolvePasstBinary)
 		if err != nil {
 			return util.Errorf("Error setting up rootless network: %v", err)
 		}
@@ -291,23 +293,37 @@ func addNamespace(spec *specs.Spec, ns specs.LinuxNamespace) {
 
 const maxResolvConfBytes = 64 << 10
 
-// readHostResolvConf reads up to maxResolvConfBytes from /etc/resolv.conf if it
-// is a regular file, returning "" on error.
-func readHostResolvConf() string {
-	f, err := os.OpenFile("/etc/resolv.conf", os.O_RDONLY|unix.O_NOCTTY|unix.O_NONBLOCK, 0)
+// readResolvConf returns the contents of the regular file at path. If the file
+// is longer than maxResolvConfBytes, it keeps only the complete lines within
+// the limit, so that a cut directive (for example, a nameserver address
+// missing its last digits) is not used.
+func readResolvConf(path string) (string, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|unix.O_NOCTTY|unix.O_NONBLOCK|unix.O_NOFOLLOW, 0)
 	if err != nil {
-		return ""
+		return "", err
 	}
 	defer f.Close()
 	fi, err := f.Stat()
-	if err != nil || !fi.Mode().IsRegular() {
-		return ""
-	}
-	b, err := io.ReadAll(io.LimitReader(f, maxResolvConfBytes))
 	if err != nil {
-		return ""
+		return "", err
 	}
-	return string(b)
+	if !fi.Mode().IsRegular() {
+		return "", fmt.Errorf("%q is not a regular file", path)
+	}
+	b, err := io.ReadAll(io.LimitReader(f, maxResolvConfBytes+1))
+	if err != nil {
+		return "", err
+	}
+	if len(b) > maxResolvConfBytes {
+		// The last line within the limit is complete only if the next
+		// byte ends it.
+		lastLineComplete := b[maxResolvConfBytes] == '\n'
+		b = b[:maxResolvConfBytes]
+		if !lastLineComplete {
+			b = b[:bytes.LastIndexByte(b, '\n')+1]
+		}
+	}
+	return string(b), nil
 }
 
 // mountCovers reports whether a mount at dst replaces target or an ancestor of
@@ -336,10 +352,13 @@ func containerRelPath(cleanRoot, path string) (string, bool) {
 }
 
 // mountsOverlapResolvConf reports whether any mount in mounts overlaps
-// /etc/resolv.conf, finalTarget, or covers any intermediate symlink hop. When
-// root is non-empty, user mount destinations are checked both lexically and
-// after symlink resolution inside root (treating resolution errors as
-// overlapping).
+// /etc/resolv.conf, finalTarget, or covers any intermediate symlink hop. It
+// also reports true when an earlier mount covers the destination of a later
+// mount, or a symlink on the way to it: the gofer installs mounts in order, so
+// it resolves the later destination inside the earlier mount's source, where
+// symlinks can redirect it to /etc. When root is non-empty, user mount
+// destinations are checked both lexically and after symlink resolution inside
+// root (treating resolution errors as overlapping).
 func mountsOverlapResolvConf(mounts []specs.Mount, root string, symlinkHops []string, finalTarget string) bool {
 	checkDst := func(dst string) bool {
 		if mountOverlaps(dst, "/etc/resolv.conf") {
@@ -359,20 +378,39 @@ func mountsOverlapResolvConf(mounts []specs.Mount, root string, symlinkHops []st
 	if root != "" {
 		cleanRoot = filepath.Clean(root)
 	}
+	// Lexical and resolved destinations of the mounts seen so far.
+	var earlier []string
 	for _, m := range mounts {
-		if checkDst(m.Destination) {
-			return true
+		if m.Destination == "" {
+			continue
 		}
-		if cleanRoot != "" && m.Destination != "" {
-			resolved, err := sandboxsetup.ResolveSymlinks(cleanRoot, m.Destination)
+		dsts := []string{m.Destination}
+		var hops []string
+		if cleanRoot != "" {
+			resolved, symlinks, err := sandboxsetup.ResolveSymlinksWithHops(cleanRoot, m.Destination)
 			if err != nil {
 				return true
 			}
 			resolvedDst, ok := containerRelPath(cleanRoot, resolved)
-			if !ok || checkDst(resolvedDst) {
+			if !ok {
+				return true
+			}
+			dsts = append(dsts, resolvedDst)
+			hops = symlinks
+		}
+		for _, dst := range append(dsts, hops...) {
+			for _, e := range earlier {
+				if mountCovers(e, dst) {
+					return true
+				}
+			}
+		}
+		for _, dst := range dsts {
+			if checkDst(dst) {
 				return true
 			}
 		}
+		earlier = append(earlier, dsts...)
 	}
 	return false
 }
@@ -405,12 +443,7 @@ func (c *Do) fallbackToHost(conf *config.Config, err error) (func(), error) {
 // setupRootlessNet configures rootless sandbox networking on conf and spec. It
 // returns a cleanup function that removes any temporary files mounted into
 // spec.
-func (c *Do) setupRootlessNet(
-	conf *config.Config,
-	spec *specs.Spec,
-	resolvePasst func(*config.Config) (string, error),
-	readResolvConf func() string,
-) (func(), error) {
+func (c *Do) setupRootlessNet(conf *config.Config, spec *specs.Spec, resolvePasst func(*config.Config) (string, error)) (func(), error) {
 	if conf.Network != config.NetworkSandbox {
 		return func() {}, nil
 	}
@@ -425,36 +458,52 @@ func (c *Do) setupRootlessNet(
 	// passt and netgofer give the sandbox its network. The sandbox gets a new,
 	// empty network namespace.
 	addNamespace(spec, specs.LinuxNamespace{Type: specs.NetworkNamespace})
-	if mountsOverlapResolvConf(spec.Mounts, "", nil, "") {
-		return func() {}, nil
-	}
 	if c.erofs != "" {
 		// The image cannot get a new mount point if its /etc/resolv.conf
 		// is a dangling symlink, so keep the image file.
 		log.Infof("Skipping /etc/resolv.conf mount in passt mode: --erofs images keep their own /etc/resolv.conf")
 		return func() {}, nil
 	}
-	if spec.Root != nil && spec.Root.Path != "" {
-		resolved, symlinks, err := sandboxsetup.ResolveSymlinksWithHops(spec.Root.Path, "/etc/resolv.conf")
-		if err != nil {
-			log.Warningf("Skipping /etc/resolv.conf mount in passt mode: resolving /etc/resolv.conf in %q: %v", spec.Root.Path, err)
-			return func() {}, nil
-		}
-		if fi, err := os.Lstat(resolved); err != nil || !fi.Mode().IsRegular() {
-			log.Warningf("Skipping /etc/resolv.conf mount in passt mode: %q is not an existing regular file (%v)", resolved, err)
-			return func() {}, nil
-		}
-		resolvedTarget, ok := containerRelPath(filepath.Clean(spec.Root.Path), resolved)
-		if !ok {
-			log.Warningf("Skipping /etc/resolv.conf mount in passt mode: %q escapes root %q", resolved, spec.Root.Path)
-			return func() {}, nil
-		}
-		if mountsOverlapResolvConf(spec.Mounts, spec.Root.Path, symlinks, resolvedTarget) {
-			log.Infof("Skipping /etc/resolv.conf mount in passt mode: user mount overlaps %q", resolvedTarget)
-			return func() {}, nil
-		}
+	if spec.Root == nil || !isHostRoot(spec.Root.Path) {
+		// A root from --root keeps its own resolver configuration, which may
+		// be meant for the sandbox (for example, a resolver started inside
+		// it).
+		log.Infof("Skipping /etc/resolv.conf mount in passt mode: the selected root keeps its own /etc/resolv.conf")
+		return func() {}, nil
 	}
-	return mountPrivateReadonlyFile("/etc/resolv.conf", passtResolvConf(readResolvConf(), readHostIPv4Addrs()), spec)
+	return mountPasstResolvConf(spec, "/")
+}
+
+// isHostRoot reports whether path is the host root directory.
+func isHostRoot(path string) bool {
+	p, err := filepath.EvalSymlinks(path)
+	return err == nil && p == "/"
+}
+
+// mountPasstResolvConf adds a read-only mount of a filtered copy of root's
+// /etc/resolv.conf (see passtResolvConf) to spec, unless user mounts could
+// redirect the new mount or root has no regular file there.
+func mountPasstResolvConf(spec *specs.Spec, root string) (func(), error) {
+	resolved, symlinks, err := sandboxsetup.ResolveSymlinksWithHops(root, "/etc/resolv.conf")
+	if err != nil {
+		log.Warningf("Skipping /etc/resolv.conf mount in passt mode: resolving /etc/resolv.conf in %q: %v", root, err)
+		return func() {}, nil
+	}
+	resolvedTarget, ok := containerRelPath(filepath.Clean(root), resolved)
+	if !ok {
+		log.Warningf("Skipping /etc/resolv.conf mount in passt mode: %q escapes root %q", resolved, root)
+		return func() {}, nil
+	}
+	if mountsOverlapResolvConf(spec.Mounts, root, symlinks, resolvedTarget) {
+		log.Infof("Skipping /etc/resolv.conf mount in passt mode: user mounts overlap %q or each other", resolvedTarget)
+		return func() {}, nil
+	}
+	contents, err := readResolvConf(resolved)
+	if err != nil {
+		log.Warningf("Skipping /etc/resolv.conf mount in passt mode: %v", err)
+		return func() {}, nil
+	}
+	return mountPrivateReadonlyFile("/etc/resolv.conf", passtResolvConf(contents, passtEgressFilter()), spec)
 }
 
 func hasControlChars(s string) bool {
@@ -467,52 +516,26 @@ func hasControlChars(s string) bool {
 	return false
 }
 
-// readHostIPv4Addrs returns the IPv4 addresses of the host network
-// interfaces, or nil on error.
-func readHostIPv4Addrs() map[[4]byte]struct{} {
-	addrs, err := net.InterfaceAddrs()
+// passtEgressFilter returns the egress filter that netgofer uses in passt
+// mode, or nil if the host interface addresses cannot be read. A nil filter
+// allows no address.
+func passtEgressFilter() *egressfilter.Filter {
+	f, err := egressfilter.New(egressfilter.Options{})
 	if err != nil {
 		log.Warningf("Failed to read host interface addresses for resolv.conf filtering: %v", err)
 		return nil
 	}
-	m := make(map[[4]byte]struct{}, len(addrs))
-	for _, a := range addrs {
-		var ip net.IP
-		switch v := a.(type) {
-		case *net.IPNet:
-			ip = v.IP
-		case *net.IPAddr:
-			ip = v.IP
-		}
-		if ip4 := ip.To4(); ip4 != nil {
-			m[[4]byte(ip4)] = struct{}{}
-		}
-	}
-	return m
-}
-
-// passtNameserverCandidate reports whether ip4 can be a sandbox nameserver in
-// passt mode. It rejects the sandbox's own eth0 address plus addresses blocked
-// by the netgofer egress filter (host interface addresses are checked
-// separately). Checked directly here to avoid linking pkg/tcpip/header into
-// runsc.
-func passtNameserverCandidate(ip4 [4]byte) bool {
-	if ip4 == sandbox.PasstGuestIPv4() || ip4[0] == 0 || ip4 == [4]byte{255, 255, 255, 255} {
-		return false
-	}
-	addr := netip.AddrFrom4(ip4)
-	return !addr.IsLoopback() && !addr.IsLinkLocalUnicast() && !addr.IsMulticast()
+	return f
 }
 
 // passtResolvConf builds /etc/resolv.conf contents for passt mode from
 // hostResolvConf. It keeps IPv4 nameservers that are reachable from the
-// sandbox (excluding the sandbox eth0 IP and addresses blocked by the netgofer
-// egress filter) along with search, domain, and options lines. When no
-// nameserver remains, it falls back to plain "nameserver 8.8.8.8" without host
-// search, domain, or options lines (for example, host options such as trust-ad
-// assume a local trusted resolver). hostAddrs holds the host interface
-// addresses, which the sandbox cannot reach.
-func passtResolvConf(hostResolvConf string, hostAddrs map[[4]byte]struct{}) string {
+// sandbox (excluding the sandbox eth0 IP and addresses that filter rejects)
+// along with search, domain, and options lines. When no nameserver remains, it
+// falls back to plain "nameserver 8.8.8.8" without host search, domain, or
+// options lines (for example, host options such as trust-ad assume a local
+// trusted resolver).
+func passtResolvConf(hostResolvConf string, filter *egressfilter.Filter) string {
 	var nameservers []string
 	var searchLines []string
 	var optionLines []string
@@ -548,14 +571,7 @@ func passtResolvConf(hostResolvConf string, hostAddrs map[[4]byte]struct{}) stri
 				continue
 			}
 			addr = addr.Unmap()
-			if !addr.Is4() {
-				continue
-			}
-			ip4 := addr.As4()
-			if !passtNameserverCandidate(ip4) {
-				continue
-			}
-			if _, ok := hostAddrs[ip4]; ok {
+			if !addr.Is4() || addr.As4() == sandbox.PasstGuestIPv4() || !filter.AllowsAddr(addr) {
 				continue
 			}
 			nameservers = append(nameservers, "nameserver "+addr.String())
