@@ -15,7 +15,6 @@
 package cmd
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -293,10 +292,7 @@ func addNamespace(spec *specs.Spec, ns specs.LinuxNamespace) {
 
 const maxResolvConfBytes = 64 << 10
 
-// readResolvConf returns the contents of the regular file at path. If the file
-// is longer than maxResolvConfBytes, it keeps only the complete lines within
-// the limit, so that a cut directive (for example, a nameserver address
-// missing its last digits) is not used.
+// readResolvConf returns the contents of the regular file at path.
 func readResolvConf(path string) (string, error) {
 	f, err := os.OpenFile(path, os.O_RDONLY|unix.O_NOCTTY|unix.O_NONBLOCK|unix.O_NOFOLLOW, 0)
 	if err != nil {
@@ -315,13 +311,7 @@ func readResolvConf(path string) (string, error) {
 		return "", err
 	}
 	if len(b) > maxResolvConfBytes {
-		// The last line within the limit is complete only if the next
-		// byte ends it.
-		lastLineComplete := b[maxResolvConfBytes] == '\n'
-		b = b[:maxResolvConfBytes]
-		if !lastLineComplete {
-			b = b[:bytes.LastIndexByte(b, '\n')+1]
-		}
+		return "", fmt.Errorf("%q is larger than %d bytes", path, maxResolvConfBytes)
 	}
 	return string(b), nil
 }
@@ -356,9 +346,9 @@ func containerRelPath(cleanRoot, path string) (string, bool) {
 // also reports true when an earlier mount covers the destination of a later
 // mount, or a symlink on the way to it: the gofer installs mounts in order, so
 // it resolves the later destination inside the earlier mount's source, where
-// symlinks can redirect it to /etc. When root is non-empty, user mount
-// destinations are checked both lexically and after symlink resolution inside
-// root (treating resolution errors as overlapping).
+// symlinks can redirect it to /etc. User mount destinations are checked both
+// lexically and after symlink resolution inside root (treating resolution
+// errors as overlapping).
 func mountsOverlapResolvConf(mounts []specs.Mount, root string, symlinkHops []string, finalTarget string) bool {
 	checkDst := func(dst string) bool {
 		if mountOverlaps(dst, "/etc/resolv.conf") {
@@ -374,30 +364,22 @@ func mountsOverlapResolvConf(mounts []specs.Mount, root string, symlinkHops []st
 		}
 		return false
 	}
-	cleanRoot := ""
-	if root != "" {
-		cleanRoot = filepath.Clean(root)
-	}
+	cleanRoot := filepath.Clean(root)
 	// Lexical and resolved destinations of the mounts seen so far.
 	var earlier []string
 	for _, m := range mounts {
 		if m.Destination == "" {
 			continue
 		}
-		dsts := []string{m.Destination}
-		var hops []string
-		if cleanRoot != "" {
-			resolved, symlinks, err := sandboxsetup.ResolveSymlinksWithHops(cleanRoot, m.Destination)
-			if err != nil {
-				return true
-			}
-			resolvedDst, ok := containerRelPath(cleanRoot, resolved)
-			if !ok {
-				return true
-			}
-			dsts = append(dsts, resolvedDst)
-			hops = symlinks
+		resolved, hops, err := sandboxsetup.ResolveSymlinksWithHops(cleanRoot, m.Destination)
+		if err != nil {
+			return true
 		}
+		resolvedDst, ok := containerRelPath(cleanRoot, resolved)
+		if !ok {
+			return true
+		}
+		dsts := []string{m.Destination, resolvedDst}
 		for _, dst := range append(dsts, hops...) {
 			for _, e := range earlier {
 				if mountCovers(e, dst) {
@@ -458,20 +440,17 @@ func (c *Do) setupRootlessNet(conf *config.Config, spec *specs.Spec, resolvePass
 	// passt and netgofer give the sandbox its network. The sandbox gets a new,
 	// empty network namespace.
 	addNamespace(spec, specs.LinuxNamespace{Type: specs.NetworkNamespace})
-	if c.erofs != "" {
-		// The image cannot get a new mount point if its /etc/resolv.conf
-		// is a dangling symlink, so keep the image file.
-		log.Infof("Skipping /etc/resolv.conf mount in passt mode: --erofs images keep their own /etc/resolv.conf")
+	// With --erofs, the root is the image, not spec.Root.Path.
+	if c.erofs != "" || !isHostRoot(spec.Root.Path) {
+		c.notifyInfo("*** Keeping /etc/resolv.conf from the root; it must name a DNS server that the sandbox can reach ***")
 		return func() {}, nil
 	}
-	if spec.Root == nil || !isHostRoot(spec.Root.Path) {
-		// A root from --root keeps its own resolver configuration, which may
-		// be meant for the sandbox (for example, a resolver started inside
-		// it).
-		log.Infof("Skipping /etc/resolv.conf mount in passt mode: the selected root keeps its own /etc/resolv.conf")
+	clean, err := mountPasstResolvConf(spec, "/")
+	if err != nil {
+		c.notifyInfo("*** Keeping /etc/resolv.conf from the root (%v); it must name a DNS server that the sandbox can reach ***", err)
 		return func() {}, nil
 	}
-	return mountPasstResolvConf(spec, "/")
+	return clean, nil
 }
 
 // isHostRoot reports whether path is the host root directory.
@@ -481,39 +460,34 @@ func isHostRoot(path string) bool {
 }
 
 // mountPasstResolvConf adds a read-only mount of a filtered copy of root's
-// /etc/resolv.conf (see passtResolvConf) to spec, unless user mounts could
-// redirect the new mount or root has no regular file there.
+// /etc/resolv.conf (see passtResolvConf) to spec. It returns an error, and
+// adds no mount, if user mounts could redirect the new mount or root has no
+// readable regular file there.
 func mountPasstResolvConf(spec *specs.Spec, root string) (func(), error) {
 	resolved, symlinks, err := sandboxsetup.ResolveSymlinksWithHops(root, "/etc/resolv.conf")
 	if err != nil {
-		log.Warningf("Skipping /etc/resolv.conf mount in passt mode: resolving /etc/resolv.conf in %q: %v", root, err)
-		return func() {}, nil
+		return nil, err
 	}
 	resolvedTarget, ok := containerRelPath(filepath.Clean(root), resolved)
 	if !ok {
-		log.Warningf("Skipping /etc/resolv.conf mount in passt mode: %q escapes root %q", resolved, root)
-		return func() {}, nil
+		return nil, fmt.Errorf("%q escapes root %q", resolved, root)
 	}
 	if mountsOverlapResolvConf(spec.Mounts, root, symlinks, resolvedTarget) {
-		log.Infof("Skipping /etc/resolv.conf mount in passt mode: user mounts overlap %q or each other", resolvedTarget)
-		return func() {}, nil
+		return nil, fmt.Errorf("user mounts overlap %q or each other", resolvedTarget)
 	}
 	contents, err := readResolvConf(resolved)
 	if err != nil {
-		log.Warningf("Skipping /etc/resolv.conf mount in passt mode: %v", err)
-		return func() {}, nil
+		return nil, err
 	}
-	return mountPrivateReadonlyFile("/etc/resolv.conf", passtResolvConf(contents, passtEgressFilter()), spec)
-}
-
-func hasControlChars(s string) bool {
-	for i := 0; i < len(s); i++ {
-		b := s[i]
-		if (b < 0x20 && b != '\t') || b == 0x7f {
-			return true
-		}
+	path, err := makeFile("/etc/resolv.conf", passtResolvConf(contents, passtEgressFilter()), spec)
+	if err != nil {
+		return nil, err
 	}
-	return false
+	// Let non-root users in the sandbox read it, as they can read the host file.
+	if err := os.Chmod(path, 0644); err != nil {
+		log.Warningf("Failed to make %q readable: %v", path, err)
+	}
+	return func() { tryRemove(path) }, nil
 }
 
 // passtEgressFilter returns the egress filter that netgofer uses in passt
@@ -543,9 +517,6 @@ func passtResolvConf(hostResolvConf string, filter *egressfilter.Filter) string 
 		line = strings.TrimRight(line, "\r")
 		if idx := strings.IndexAny(line, "#;"); idx >= 0 {
 			line = line[:idx]
-		}
-		if hasControlChars(line) {
-			continue
 		}
 		trimmed := strings.TrimSpace(line)
 		if trimmed == "" {
@@ -680,26 +651,26 @@ func (c *Do) setupNet(cid string, spec *specs.Spec) (func(), error) {
 		args := strings.Split(cmd, " ")
 		cmd := exec.Command(args[0], args[1:]...)
 		if err := cmd.Run(); err != nil {
-			c.cleanupNet(cid, dev, "")
+			c.cleanupNet(cid, dev, "", "", "")
 			return nil, fmt.Errorf("failed to run %q: %v", cmd, err)
 		}
 	}
 
-	tmpDir, err := os.MkdirTemp("", "runsc-do-net-")
+	resolvPath, err := makeFile("/etc/resolv.conf", "nameserver 8.8.8.8\n", spec)
 	if err != nil {
-		c.cleanupNet(cid, dev, "")
+		c.cleanupNet(cid, dev, "", "", "")
+		return nil, err
+	}
+	hostnamePath, err := makeFile("/etc/hostname", cid+"\n", spec)
+	if err != nil {
+		c.cleanupNet(cid, dev, resolvPath, "", "")
 		return nil, err
 	}
 	hosts := fmt.Sprintf("127.0.0.1\tlocalhost\n%s\t%s\n", c.ip, cid)
-	for _, f := range []struct{ dest, content string }{
-		{"/etc/resolv.conf", "nameserver 8.8.8.8\n"},
-		{"/etc/hostname", cid + "\n"},
-		{"/etc/hosts", hosts},
-	} {
-		if err := addPrivateReadonlyFile(tmpDir, f.dest, f.content, spec); err != nil {
-			c.cleanupNet(cid, dev, tmpDir)
-			return nil, err
-		}
+	hostsPath, err := makeFile("/etc/hosts", hosts, spec)
+	if err != nil {
+		c.cleanupNet(cid, dev, resolvPath, hostnamePath, "")
+		return nil, err
 	}
 
 	netns := specs.LinuxNamespace{
@@ -708,7 +679,7 @@ func (c *Do) setupNet(cid string, spec *specs.Spec) (func(), error) {
 	}
 	addNamespace(spec, netns)
 
-	return func() { c.cleanupNet(cid, dev, tmpDir) }, nil
+	return func() { c.cleanupNet(cid, dev, resolvPath, hostnamePath, hostsPath) }, nil
 }
 
 // cleanupNet tries to cleanup the network setup in setupNet.
@@ -718,7 +689,7 @@ func (c *Do) setupNet(cid string, spec *specs.Spec) (func(), error) {
 //
 // Unfortunately none of this can be automatically cleaned up on process exit,
 // we must do so explicitly.
-func (c *Do) cleanupNet(cid, dev, tmpDir string) {
+func (c *Do) cleanupNet(cid, dev, resolvPath, hostnamePath, hostsPath string) {
 	_, peer := deviceNames(cid)
 
 	cmds := []string{
@@ -738,11 +709,9 @@ func (c *Do) cleanupNet(cid, dev, tmpDir string) {
 		}
 	}
 
-	if tmpDir != "" {
-		if err := os.RemoveAll(tmpDir); err != nil {
-			log.Warningf("Failed to remove %q: %v", tmpDir, err)
-		}
-	}
+	tryRemove(resolvPath)
+	tryRemove(hostnamePath)
+	tryRemove(hostsPath)
 }
 
 func deviceNames(cid string) (string, string) {
@@ -771,47 +740,34 @@ func deviceMTU(dev string) (int, error) {
 	return intf.MTU, nil
 }
 
-func addPrivateReadonlyFile(tmpDir, dest, content string, spec *specs.Spec) error {
-	src := filepath.Join(tmpDir, filepath.Base(dest))
-	f, err := os.OpenFile(src, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0644)
+func makeFile(dest, content string, spec *specs.Spec) (string, error) {
+	tmpFile, err := os.CreateTemp("", filepath.Base(dest))
 	if err != nil {
-		return err
+		return "", err
 	}
-	if err := f.Chmod(0644); err != nil {
-		_ = f.Close()
-		return err
-	}
-	if _, err := f.WriteString(content); err != nil {
-		_ = f.Close()
-		return err
-	}
-	if err := f.Close(); err != nil {
-		return err
+	if _, err := tmpFile.WriteString(content); err != nil {
+		if err := os.Remove(tmpFile.Name()); err != nil {
+			log.Warningf("Failed to remove %q: %v", tmpFile.Name(), err)
+		}
+		return "", err
 	}
 	spec.Mounts = append(spec.Mounts, specs.Mount{
-		Source:      src,
+		Source:      tmpFile.Name(),
 		Destination: dest,
 		Type:        "bind",
-		Options:     []string{"ro", "nosuid", "nodev", "noexec"},
+		Options:     []string{"ro"},
 	})
-	return nil
+	return tmpFile.Name(), nil
 }
 
-func mountPrivateReadonlyFile(dest, content string, spec *specs.Spec) (func(), error) {
-	tmpDir, err := os.MkdirTemp("", "runsc-do-net-")
-	if err != nil {
-		return nil, err
+func tryRemove(path string) {
+	if path == "" {
+		return
 	}
-	clean := func() {
-		if err := os.RemoveAll(tmpDir); err != nil {
-			log.Warningf("Failed to remove %q: %v", tmpDir, err)
-		}
+
+	if err := os.Remove(path); err != nil {
+		log.Warningf("Failed to remove %q: %v", path, err)
 	}
-	if err := addPrivateReadonlyFile(tmpDir, dest, content, spec); err != nil {
-		clean()
-		return nil, err
-	}
-	return clean, nil
 }
 
 func calculatePeerIP(ip string) (string, error) {
