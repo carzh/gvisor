@@ -82,14 +82,14 @@ func ResolveSymlinks(root, rel string) (string, error) {
 // resolveSymlinks is like ResolveSymlinks. It also returns the Lstat result of
 // the resolved path, or nil if the path does not exist or is root.
 func resolveSymlinks(root, rel string) (string, os.FileInfo, error) {
-	return resolveSymlinksImpl(root, root, rel, 255)
+	remaining := uint(255)
+	return resolveSymlinksImpl(root, root, rel, &remaining)
 }
 
-func resolveSymlinksImpl(root, base, rel string, followCount uint) (string, os.FileInfo, error) {
-	if followCount == 0 {
-		return "", nil, fmt.Errorf("too many symlinks to follow, path: %q", filepath.Join(base, rel))
-	}
-
+// resolveSymlinksImpl follows at most *remaining symlinks in total, so that
+// symlinks that name other symlinks several times cannot make it take
+// exponential time.
+func resolveSymlinksImpl(root, base, rel string, remaining *uint) (string, os.FileInfo, error) {
 	var lastFI os.FileInfo
 	rel = filepath.Clean(rel)
 	for _, name := range strings.Split(rel, string(filepath.Separator)) {
@@ -117,6 +117,10 @@ func resolveSymlinksImpl(root, base, rel string, followCount uint) (string, os.F
 			continue
 		}
 		if fi.Mode()&os.ModeSymlink != 0 {
+			if *remaining == 0 {
+				return "", nil, fmt.Errorf("too many symlinks to follow, path: %q", path)
+			}
+			*remaining--
 			link, err := os.Readlink(path)
 			if err != nil {
 				return "", nil, err
@@ -124,7 +128,7 @@ func resolveSymlinksImpl(root, base, rel string, followCount uint) (string, os.F
 			if filepath.IsAbs(link) {
 				base = root
 			}
-			base, lastFI, err = resolveSymlinksImpl(root, base, link, followCount-1)
+			base, lastFI, err = resolveSymlinksImpl(root, base, link, remaining)
 			if err != nil {
 				return "", nil, err
 			}
