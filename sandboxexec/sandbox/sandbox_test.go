@@ -440,7 +440,8 @@ func TestSandboxConfigFileMode(t *testing.T) {
 
 // TestSandboxExistingConfigFile checks that New does not reuse a config.json
 // left in the bundle directory, because a reader of the old file could then
-// read the new one.
+// read the new one. It also checks that the failed New keeps the state
+// directory that existed before it, because other sandboxes can use it.
 func TestSandboxExistingConfigFile(t *testing.T) {
 	ctx := context.Background()
 	runtimeDir := t.TempDir()
@@ -452,6 +453,13 @@ func TestSandboxExistingConfigFile(t *testing.T) {
 	const old = "old config"
 	if err := os.WriteFile(configPath, []byte(old), 0644); err != nil {
 		t.Fatalf("failed to write config.json: %v", err)
+	}
+	marker := filepath.Join(runtimeDir, "state", "other-sandbox")
+	if err := os.MkdirAll(filepath.Dir(marker), 0700); err != nil {
+		t.Fatalf("failed to create state directory: %v", err)
+	}
+	if err := os.WriteFile(marker, nil, 0600); err != nil {
+		t.Fatalf("failed to write state marker: %v", err)
 	}
 
 	sb, err := sandbox.New(ctx,
@@ -469,6 +477,9 @@ func TestSandboxExistingConfigFile(t *testing.T) {
 	}
 	if string(got) != old {
 		t.Errorf("config.json = %q after rejected New, want %q", got, old)
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Errorf("state marker missing after rejected New: %v", err)
 	}
 }
 

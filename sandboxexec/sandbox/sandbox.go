@@ -515,7 +515,7 @@ func New(ctx context.Context, opts ...Option) (*Sandbox, error) {
 	}
 
 	var stateDir, bundleDir string
-	var ownStateDir, created bool
+	var ownStateDir, madeStateDir, created bool
 	defer func() {
 		if created {
 			return
@@ -523,7 +523,9 @@ func New(ctx context.Context, opts ...Option) (*Sandbox, error) {
 		if bundleDir != "" {
 			os.RemoveAll(bundleDir)
 		}
-		if ownStateDir {
+		// Other sandboxes can share a state directory that already
+		// existed, so only remove one that this call made.
+		if ownStateDir && madeStateDir {
 			specutils.UnmountNullNetNS(stateDir)
 			os.RemoveAll(stateDir)
 		}
@@ -541,11 +543,17 @@ func New(ctx context.Context, opts ...Option) (*Sandbox, error) {
 	if ownStateDir {
 		stateDir = filepath.Join(options.runtimeDir, "state")
 	}
+	if err := os.MkdirAll(filepath.Dir(stateDir), 0700); err != nil {
+		return nil, fmt.Errorf("failed to create sandbox state directory: %v", err)
+	}
+	// Mkdir fails if stateDir already exists. MkdirAll then fails if
+	// stateDir is not a directory.
+	madeStateDir = os.Mkdir(stateDir, 0700) == nil
 	if err := os.MkdirAll(stateDir, 0700); err != nil {
 		return nil, fmt.Errorf("failed to create sandbox state directory: %v", err)
 	}
 	if ownStateDir {
-		// Only check a directory this sandbox created.
+		// Only check the default state directory.
 		fi, err := os.Stat(stateDir)
 		if err != nil {
 			return nil, fmt.Errorf("failed to stat sandbox state directory: %v", err)
