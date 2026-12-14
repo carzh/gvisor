@@ -632,67 +632,45 @@ TEST(NetlinkRouteTest, LinkChangeMulticast) {
   FileDescriptor listener =
       ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE, &mcast_addr));
 
+  auto expect_multicast_event = [&](bool want_set) {
+    bool notified = false;
+    unsigned int change = 0;
+    struct pollfd pfd = {.fd = listener.get(), .events = POLLIN};
+    ASSERT_THAT(RetryEINTR(poll)(&pfd, 1, 1000), SyscallSucceedsWithValue(1));
+    ASSERT_NO_ERRNO(NetlinkResponse(
+        listener,
+        [&](const struct nlmsghdr* hdr) {
+          if (hdr->nlmsg_type != RTM_NEWLINK) {
+            return;
+          }
+          const struct ifinfomsg* msg =
+              reinterpret_cast<const struct ifinfomsg*>(NLMSG_DATA(hdr));
+          if (msg->ifi_family == AF_UNSPEC && msg->ifi_index == lo.index &&
+              ((msg->ifi_flags & IFF_MULTICAST) != 0) == want_set) {
+            notified = true;
+            change = msg->ifi_change;
+          }
+        },
+        /*expect_nlmsgerr=*/false));
+    EXPECT_TRUE(notified);
+    EXPECT_EQ(change, static_cast<unsigned int>(IFF_MULTICAST));
+  };
+
   ASSERT_NO_ERRNO(LinkChangeFlags(lo.index, IFF_MULTICAST, IFF_MULTICAST));
   lo = ASSERT_NO_ERRNO_AND_VALUE(LoopbackLink());
   EXPECT_EQ(lo.flags & IFF_MULTICAST, IFF_MULTICAST);
-
-  // The change is announced to RTMGRP_LINK.
-  bool notified = false;
-  unsigned int change = 0;
-  struct pollfd pfd = {.fd = listener.get(), .events = POLLIN};
-  ASSERT_THAT(RetryEINTR(poll)(&pfd, 1, 1000), SyscallSucceedsWithValue(1));
-  ASSERT_NO_ERRNO(NetlinkResponse(
-      listener,
-      [&](const struct nlmsghdr* hdr) {
-        if (hdr->nlmsg_type != RTM_NEWLINK) {
-          return;
-        }
-        const struct ifinfomsg* msg =
-            reinterpret_cast<const struct ifinfomsg*>(NLMSG_DATA(hdr));
-        if (msg->ifi_index == lo.index && (msg->ifi_flags & IFF_MULTICAST)) {
-          notified = true;
-          change = msg->ifi_change;
-        }
-      },
-      /*expect_nlmsgerr=*/false));
-  EXPECT_TRUE(notified);
-  // ifi_change holds the flags that changed.
-  EXPECT_EQ(change, static_cast<unsigned int>(IFF_MULTICAST));
+  expect_multicast_event(/*want_set=*/true);
 
   ASSERT_NO_ERRNO(LinkChangeFlags(lo.index, 0, IFF_MULTICAST));
   lo = ASSERT_NO_ERRNO_AND_VALUE(LoopbackLink());
   EXPECT_EQ(lo.flags & IFF_MULTICAST, 0u);
-}
+  expect_multicast_event(/*want_set=*/false);
 
-// RTM_NEWLINK changes the flags before it applies IFLA_MASTER. If IFLA_MASTER
-// fails, the flag change stays applied and is still announced.
-TEST(NetlinkRouteTest, LinkChangeFlagsAnnouncedWhenMasterFails) {
-  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
-  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
-  SKIP_IF(IsRunningWithHostinet());
-  // Don't do cooperative save/restore because netstack state is not restored.
-  const DisableSave ds;
-
-  const FileDescriptor curr_nsfd =
-      ASSERT_NO_ERRNO_AND_VALUE(Open("/proc/thread-self/ns/net", O_RDONLY));
-  Cleanup restore_netns = Cleanup([&] {
-    ASSERT_THAT(setns(curr_nsfd.get(), CLONE_NEWNET),
-                SyscallSucceedsWithValue(0));
-  });
-  ASSERT_THAT(unshare(CLONE_NEWNET), SyscallSucceedsWithValue(0));
-
-  Link lo = ASSERT_NO_ERRNO_AND_VALUE(LoopbackLink());
-  ASSERT_EQ(lo.flags & IFF_MULTICAST, 0u);
-
-  struct sockaddr_nl mcast_addr = {};
-  mcast_addr.nl_family = AF_NETLINK;
-  mcast_addr.nl_groups = RTMGRP_LINK;
-  FileDescriptor listener =
-      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE, &mcast_addr));
+  // RTM_NEWLINK applies flag changes before IFLA_MASTER. lo cannot be a
+  // master device, so IFLA_MASTER fails with EOPNOTSUPP, but the flag change
+  // stays applied and is still announced.
   FileDescriptor fd =
       ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
-
-  // lo cannot be a master device, so IFLA_MASTER fails with EOPNOTSUPP.
   struct request {
     struct nlmsghdr hdr;
     struct ifinfomsg ifm;
@@ -716,28 +694,7 @@ TEST(NetlinkRouteTest, LinkChangeFlagsAnnouncedWhenMasterFails) {
 
   lo = ASSERT_NO_ERRNO_AND_VALUE(LoopbackLink());
   EXPECT_EQ(lo.flags & IFF_MULTICAST, IFF_MULTICAST);
-
-  bool notified = false;
-  unsigned int change = 0;
-  struct pollfd pfd = {.fd = listener.get(), .events = POLLIN};
-  ASSERT_THAT(RetryEINTR(poll)(&pfd, 1, 1000), SyscallSucceedsWithValue(1));
-  ASSERT_NO_ERRNO(NetlinkResponse(
-      listener,
-      [&](const struct nlmsghdr* hdr) {
-        if (hdr->nlmsg_type != RTM_NEWLINK) {
-          return;
-        }
-        const struct ifinfomsg* msg =
-            reinterpret_cast<const struct ifinfomsg*>(NLMSG_DATA(hdr));
-        if (msg->ifi_index == lo.index && (msg->ifi_flags & IFF_MULTICAST)) {
-          notified = true;
-          change = msg->ifi_change;
-        }
-      },
-      /*expect_nlmsgerr=*/false));
-  EXPECT_TRUE(notified);
-  // ifi_change holds the flags that changed.
-  EXPECT_EQ(change, static_cast<unsigned int>(IFF_MULTICAST));
+  expect_multicast_event(/*want_set=*/true);
 }
 
 TEST(NetlinkRouteTest, GetLinkByName) {

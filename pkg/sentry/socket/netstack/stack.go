@@ -397,8 +397,8 @@ func (s *Stack) setLinkLocked(ctx context.Context, id tcpip.NICID, linkAttrs map
 	for t, v := range linkAttrs {
 		switch t {
 		case linux.IFLA_MASTER:
-			// Enslavement is applied after the up/down change below, to match
-			// Linux's do_setlink, which calls do_set_master after
+			// Enslavement is applied after the interface flag changes below, to
+			// match Linux's do_setlink, which calls do_set_master after
 			// dev_change_flags.
 		case linux.IFLA_ADDRESS:
 			if len(v) != tcpip.LinkAddressSize {
@@ -440,14 +440,15 @@ func (s *Stack) setLinkLocked(ctx context.Context, id tcpip.NICID, linkAttrs map
 	// Apply the interface flag changes after the attribute changes above.
 	if setFlags {
 		var err *syserr.Error
-		if flagChanges, err = src.setLinkFlagsLocked(ctx, id, nicInfo.Flags, want); err != nil {
+		flagChanges, err = src.setLinkFlagsLocked(ctx, id, nicInfo.Flags, want)
+		changed = changed || flagChanges != 0
+		if err != nil {
 			return err
 		}
-		changed = changed || flagChanges != 0
 	}
 
-	// Apply enslavement (IFLA_MASTER) after the up/down change, matching
-	// Linux's do_setlink ordering.
+	// Apply enslavement (IFLA_MASTER) after the interface flag changes,
+	// matching Linux's do_setlink ordering.
 	if v, ok := linkAttrs[linux.IFLA_MASTER]; ok {
 		master, ok := v.Uint32()
 		if !ok {
@@ -511,34 +512,31 @@ func (s *Stack) SetInterfaceFlags(ctx context.Context, id tcpip.NICID, flags uin
 		return err
 	}
 	flagChanges, err := s.setLinkFlagsLocked(ctx, id, nicInfo.Flags, want)
-	if err != nil {
-		return err
-	}
 	if flagChanges != 0 {
 		s.sendChangeEvent(ctx, id, flagChanges)
 	}
-	return nil
+	return err
 }
 
 // setLinkFlagsLocked applies the modeled flags in want, a result of
 // combineLinkFlags, to interface id, whose current state is cur. It returns
 // the flags that it changed. A flag that is already in the requested state is
 // skipped: Linux performs no work and sends no notification for a no-op flag
-// change. On error, the flag changes made before the error stay applied but
-// are not announced, like Linux's dev_change_flags.
+// change. On error, the flag changes made before the error stay applied and
+// are included in the returned bitmask so callers can announce them.
 //
 // precondition: s.linkMu is held.
 func (s *Stack) setLinkFlagsLocked(ctx context.Context, id tcpip.NICID, cur stack.NICStateFlags, want uint32) (uint32, *syserr.Error) {
 	var changes uint32
 	if multicast := want&linux.IFF_MULTICAST != 0; multicast != cur.Multicast {
 		if err := s.Stack.SetNICMulticast(id, multicast); err != nil {
-			return 0, syserr.TranslateNetstackError(err)
+			return changes, syserr.TranslateNetstackError(err)
 		}
 		changes |= linux.IFF_MULTICAST
 	}
 	if up := want&linux.IFF_UP != 0; up != cur.Up {
 		if err := s.setUpLocked(ctx, id, up); err != nil {
-			return 0, err
+			return changes, err
 		}
 		changes |= linux.IFF_UP
 	}

@@ -590,7 +590,7 @@ TEST(NetdeviceTest, SetInterfaceFlagsMulticast) {
         }
         const struct ifinfomsg* msg =
             reinterpret_cast<const struct ifinfomsg*>(NLMSG_DATA(hdr));
-        if (msg->ifi_index == tap_index &&
+        if (msg->ifi_family == AF_UNSPEC && msg->ifi_index == tap_index &&
             (msg->ifi_flags & (IFF_UP | IFF_MULTICAST)) ==
                 (IFF_UP | IFF_MULTICAST)) {
           notified = true;
