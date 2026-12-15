@@ -21,6 +21,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -154,6 +155,9 @@ func TestMountPasstResolvConf(t *testing.T) {
 		t.Cleanup(clean)
 		if len(spec.Mounts) != 1 || spec.Mounts[0].Destination != "/etc/resolv.conf" {
 			t.Fatalf("spec.Mounts = %+v, want 1 mount for /etc/resolv.conf", spec.Mounts)
+		}
+		if spec.Mounts[0].Type != "bind" || !slices.Equal(spec.Mounts[0].Options, []string{"ro"}) {
+			t.Errorf("spec.Mounts[0] = %+v, want Type=\"bind\" and Options=[\"ro\"]", spec.Mounts[0])
 		}
 		src := spec.Mounts[0].Source
 		got, err := os.ReadFile(src)
@@ -371,6 +375,41 @@ func TestSetupRootlessNet(t *testing.T) {
 	oldPasstBin := writeFakePasstScript(t, "old-passt", "2024_02_20.1e6f92b")
 	rootWithResolv := writeResolvConfRoot(t, "nameserver 127.0.0.1\n")
 
+	newFlagConf := func(t *testing.T, args ...string) *config.Config {
+		t.Helper()
+		fs := flag.NewFlagSet("test", flag.ContinueOnError)
+		config.RegisterFlags(fs)
+		if err := fs.Parse(args); err != nil {
+			t.Fatalf("fs.Parse(%v) failed: %v", args, err)
+		}
+		conf, err := config.NewFromFlags(fs)
+		if err != nil {
+			t.Fatalf("config.NewFromFlags(%v) failed: %v", args, err)
+		}
+		return conf
+	}
+
+	t.Run("non-sandbox network leaves config untouched", func(t *testing.T) {
+		var stderr bytes.Buffer
+		doCmd := &Do{errOut: &stderr}
+		conf := newFlagConf(t, "--rootless", "--network=host")
+		spec := &specs.Spec{Root: &specs.Root{Path: rootWithResolv}}
+		gotBin, clean, err := doCmd.setupRootlessNet(conf, spec, "/", sandbox.ResolvePasstBinary)
+		if err != nil {
+			t.Fatalf("setupRootlessNet(host) failed: %v", err)
+		}
+		clean()
+		if gotBin.Path() != "" {
+			t.Errorf("checkedPasstBin = %q, want empty", gotBin.Path())
+		}
+		if conf.Network != config.NetworkHost {
+			t.Errorf("conf.Network = %v, want %v", conf.Network, config.NetworkHost)
+		}
+		if len(spec.Mounts) != 0 || spec.Linux != nil || stderr.Len() != 0 {
+			t.Errorf("mounts=%+v linux=%+v stderr=%q, want untouched", spec.Mounts, spec.Linux, stderr.String())
+		}
+	})
+
 	t.Run("quiet suppresses passt notice and host fallback warning", func(t *testing.T) {
 		var stderr bytes.Buffer
 		doCmd := &Do{quiet: true, errOut: &stderr}
@@ -379,24 +418,82 @@ func TestSetupRootlessNet(t *testing.T) {
 			Network:     config.NetworkSandbox,
 			PasstBinary: passtBin,
 		}
-		clean, err := doCmd.setupRootlessNet(conf, &specs.Spec{Root: &specs.Root{Path: rootWithResolv}}, sandbox.ResolvePasstBinary)
+		gotBin, clean, err := doCmd.setupRootlessNet(conf, &specs.Spec{Root: &specs.Root{Path: rootWithResolv}}, "/", sandbox.ResolvePasstBinary)
 		if err != nil {
 			t.Fatalf("setupRootlessNet(passt) failed: %v", err)
 		}
 		clean()
+		if gotBin.Path() != passtBin {
+			t.Errorf("checkedPasstBin = %q, want %q", gotBin.Path(), passtBin)
+		}
 		if stderr.Len() != 0 {
 			t.Errorf("stderr on passt startup with --quiet = %q, want empty", stderr.String())
 		}
 
 		fallbackConf := &config.Config{Rootless: true, Network: config.NetworkSandbox}
 		missingDefault := func(*config.Config) (string, error) { return "", errors.New("passt missing") }
-		clean, err = doCmd.setupRootlessNet(fallbackConf, &specs.Spec{}, missingDefault)
+		gotBin, clean, err = doCmd.setupRootlessNet(fallbackConf, &specs.Spec{}, "/", missingDefault)
 		if err != nil {
 			t.Fatalf("setupRootlessNet(fallback) failed: %v", err)
 		}
 		clean()
+		if gotBin.Path() != "" {
+			t.Errorf("checkedPasstBin on fallback = %q, want empty", gotBin.Path())
+		}
 		if stderr.Len() != 0 {
 			t.Errorf("stderr on host fallback with --quiet = %q, want empty", stderr.String())
+		}
+	})
+
+	t.Run("host root mounts filtered resolv.conf and keeps root copy on overlap", func(t *testing.T) {
+		hostRoot := writeResolvConfRoot(t, "nameserver 192.0.2.53\n")
+		for _, tc := range []struct {
+			name        string
+			mounts      []specs.Mount
+			wantMounted bool
+		}{
+			{name: "no overlapping mount", wantMounted: true},
+			{name: "overlapping mount keeps root resolv.conf", mounts: []specs.Mount{{Destination: "/etc/resolv.conf"}}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var stderr bytes.Buffer
+				doCmd := &Do{errOut: &stderr}
+				conf := &config.Config{
+					Rootless:    true,
+					Network:     config.NetworkSandbox,
+					PasstBinary: passtBin,
+				}
+				spec := &specs.Spec{
+					Root:   &specs.Root{Path: hostRoot},
+					Mounts: append([]specs.Mount(nil), tc.mounts...),
+				}
+				gotBin, clean, err := doCmd.setupRootlessNet(conf, spec, hostRoot, sandbox.ResolvePasstBinary)
+				if err != nil {
+					t.Fatalf("setupRootlessNet() failed: %v", err)
+				}
+				defer clean()
+				if gotBin.Path() != passtBin {
+					t.Errorf("checkedPasstBin = %q, want %q", gotBin.Path(), passtBin)
+				}
+				if spec.Linux == nil || len(spec.Linux.Namespaces) != 1 || spec.Linux.Namespaces[0].Type != specs.NetworkNamespace {
+					t.Errorf("spec.Linux = %+v, want a new network namespace", spec.Linux)
+				}
+				if tc.wantMounted {
+					if len(spec.Mounts) != 1 || spec.Mounts[0].Destination != "/etc/resolv.conf" || spec.Mounts[0].Type != "bind" || !slices.Equal(spec.Mounts[0].Options, []string{"ro"}) {
+						t.Errorf("spec.Mounts = %+v, want 1 read-only bind mount for /etc/resolv.conf", spec.Mounts)
+					}
+					if strings.Contains(stderr.String(), "Keeping /etc/resolv.conf") {
+						t.Errorf("stderr = %q, must not print Keeping /etc/resolv.conf", stderr.String())
+					}
+				} else {
+					if len(spec.Mounts) != len(tc.mounts) {
+						t.Errorf("spec.Mounts = %+v, want no generated resolv.conf mount", spec.Mounts)
+					}
+					if !strings.Contains(stderr.String(), "Keeping /etc/resolv.conf") {
+						t.Errorf("stderr = %q, want notice about keeping /etc/resolv.conf", stderr.String())
+					}
+				}
+			})
 		}
 	})
 
@@ -418,11 +515,14 @@ func TestSetupRootlessNet(t *testing.T) {
 				PasstBinary: passtBin,
 			}
 			spec := &specs.Spec{Root: &specs.Root{Path: tc.root}}
-			clean, err := doCmd.setupRootlessNet(conf, spec, sandbox.ResolvePasstBinary)
+			gotBin, clean, err := doCmd.setupRootlessNet(conf, spec, "/", sandbox.ResolvePasstBinary)
 			if err != nil {
 				t.Fatalf("setupRootlessNet(erofs=%q) failed: %v", erofs, err)
 			}
 			clean()
+			if gotBin.Path() != passtBin {
+				t.Errorf("erofs=%q: checkedPasstBin = %q, want %q", erofs, gotBin.Path(), passtBin)
+			}
 			if len(spec.Mounts) != 0 {
 				t.Errorf("erofs=%q: spec.Mounts=%+v, want no mount", erofs, spec.Mounts)
 			}
@@ -468,11 +568,14 @@ func TestSetupRootlessNet(t *testing.T) {
 					NumNetworkChannels: 1,
 				}
 				spec := &specs.Spec{Root: &specs.Root{Path: rootWithResolv}}
-				clean, err := doCmd.setupRootlessNet(conf, spec, tc.resolve)
+				gotBin, clean, err := doCmd.setupRootlessNet(conf, spec, "/", tc.resolve)
 				if err != nil {
 					t.Fatalf("setupRootlessNet() failed: %v", err)
 				}
 				defer clean()
+				if gotBin.Path() != "" {
+					t.Errorf("checkedPasstBin = %q, want empty on fallback", gotBin.Path())
+				}
 				if len(spec.Mounts) != 0 || spec.Linux != nil {
 					t.Errorf("mounts=%+v linux=%+v, want no passt setup", spec.Mounts, spec.Linux)
 				}
@@ -495,19 +598,6 @@ func TestSetupRootlessNet(t *testing.T) {
 	t.Run("explicit passt or sandbox-only network flags return error instead of switching to host", func(t *testing.T) {
 		missingDefault := func(*config.Config) (string, error) {
 			return "", errors.New("default passt not found")
-		}
-		newFlagConf := func(t *testing.T, args ...string) *config.Config {
-			t.Helper()
-			fs := flag.NewFlagSet("test", flag.ContinueOnError)
-			config.RegisterFlags(fs)
-			if err := fs.Parse(args); err != nil {
-				t.Fatalf("fs.Parse(%v) failed: %v", args, err)
-			}
-			conf, err := config.NewFromFlags(fs)
-			if err != nil {
-				t.Fatalf("config.NewFromFlags(%v) failed: %v", args, err)
-			}
-			return conf
 		}
 		for _, tc := range []struct {
 			name    string
@@ -579,7 +669,7 @@ func TestSetupRootlessNet(t *testing.T) {
 			t.Run(tc.name, func(t *testing.T) {
 				var stderr bytes.Buffer
 				doCmd := &Do{errOut: &stderr}
-				_, err := doCmd.setupRootlessNet(tc.conf, &specs.Spec{}, tc.resolve)
+				_, _, err := doCmd.setupRootlessNet(tc.conf, &specs.Spec{}, "/", tc.resolve)
 				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 					t.Fatalf("setupRootlessNet() = %v, want error containing %q", err, tc.wantErr)
 				}

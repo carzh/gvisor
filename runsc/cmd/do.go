@@ -257,10 +257,12 @@ func (c *Do) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcommand
 		return util.Errorf("FetchSpec failed: %v", err)
 	}
 
+	var checkedPasstBin sandbox.CheckedPasstBinary
 	if conf.Network == config.NetworkNone {
 		addNamespace(spec, specs.LinuxNamespace{Type: specs.NetworkNamespace})
 	} else if conf.Rootless {
-		clean, err := c.setupRootlessNet(conf, spec, sandbox.ResolvePasstBinary)
+		var clean func()
+		checkedPasstBin, clean, err = c.setupRootlessNet(conf, spec, "/", sandbox.ResolvePasstBinary)
 		if err != nil {
 			return util.Errorf("Error setting up rootless network: %v", err)
 		}
@@ -281,7 +283,7 @@ func (c *Do) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcommand
 		}
 	}
 
-	return startContainerAndWait(spec, conf, cid, waitStatus)
+	return startContainerAndWait(spec, conf, cid, checkedPasstBin, waitStatus)
 }
 
 func addNamespace(spec *specs.Spec, ns specs.LinuxNamespace) {
@@ -407,52 +409,65 @@ func canFallbackToHost(conf *config.Config) bool {
 		!conf.LogPackets
 }
 
-func (c *Do) fallbackToHost(conf *config.Config, err error) (func(), error) {
+func (c *Do) fallbackToHost(conf *config.Config, err error) error {
 	if !canFallbackToHost(conf) {
-		return nil, err
+		return err
 	}
 	c.notifySecurityWarning("*** Warning: %v; switching to host ***", err)
 	conf.Network = config.NetworkHost
-	return func() {}, nil
+	return nil
 }
 
 // setupRootlessNet configures rootless sandbox networking on conf and spec. It
-// returns a cleanup function that removes any temporary files mounted into
-// spec.
-func (c *Do) setupRootlessNet(conf *config.Config, spec *specs.Spec, resolvePasst func(*config.Config) (string, error)) (func(), error) {
+// returns the verified passt binary (zero value if passt is not used) and a
+// cleanup function that removes any temporary files mounted into spec.
+func (c *Do) setupRootlessNet(conf *config.Config, spec *specs.Spec, hostRoot string, resolvePasst func(*config.Config) (string, error)) (sandbox.CheckedPasstBinary, func(), error) {
 	if conf.Network != config.NetworkSandbox {
-		return func() {}, nil
+		return sandbox.CheckedPasstBinary{}, func() {}, nil
 	}
 	passtBin, err := resolvePasst(conf)
 	if err != nil {
-		return c.fallbackToHost(conf, err)
+		return sandbox.CheckedPasstBinary{}, func() {}, c.fallbackToHost(conf, err)
 	}
-	// createSandboxProcess checks the version again. This check lets do switch
-	// to host networking instead of failing.
-	if err := sandbox.CheckPasstVersion(passtBin); err != nil {
-		return c.fallbackToHost(conf, err)
+	// Check the version before switching to passt so bare do can still fall
+	// back to host networking. The verified result is passed to sandbox.Args.
+	checkedPasstBin, err := sandbox.CheckPasstVersion(passtBin)
+	if err != nil {
+		return sandbox.CheckedPasstBinary{}, func() {}, c.fallbackToHost(conf, err)
 	}
 	c.notifyInfo("*** Using passt (%s) for rootless sandbox networking ***", passtBin)
 	// passt and netgofer give the sandbox its network. The sandbox gets a new,
 	// empty network namespace.
 	addNamespace(spec, specs.LinuxNamespace{Type: specs.NetworkNamespace})
 	// With --erofs, the root is the image, not spec.Root.Path.
-	if c.erofs != "" || !isHostRoot(spec.Root.Path) {
+	if c.erofs != "" || !isHostRoot(spec.Root.Path, hostRoot) {
 		c.notifyInfo("*** Keeping /etc/resolv.conf from the root; it must name a DNS server that the sandbox can reach ***")
-		return func() {}, nil
+		return checkedPasstBin, func() {}, nil
 	}
-	clean, err := mountPasstResolvConf(spec, "/")
+	clean, err := mountPasstResolvConf(spec, hostRoot)
 	if err != nil {
 		c.notifyInfo("*** Keeping /etc/resolv.conf from the root (%v); it must name a DNS server that the sandbox can reach ***", err)
-		return func() {}, nil
+		return checkedPasstBin, func() {}, nil
 	}
-	return clean, nil
+	return checkedPasstBin, clean, nil
 }
 
-// isHostRoot reports whether path is the host root directory.
-func isHostRoot(path string) bool {
+// isHostRoot reports whether path resolves to hostRoot.
+func isHostRoot(path, hostRoot string) bool {
 	p, err := filepath.EvalSymlinks(path)
-	return err == nil && p == "/"
+	if err != nil {
+		return false
+	}
+	hr, err := filepath.EvalSymlinks(hostRoot)
+	if err != nil || p != hr {
+		return false
+	}
+	fi, err := os.Stat(path)
+	if err != nil {
+		return false
+	}
+	hfi, err := os.Stat(hostRoot)
+	return err == nil && os.SameFile(fi, hfi)
 }
 
 // systemdResolvedUpstream is the file in which systemd-resolved lists its
@@ -819,7 +834,7 @@ func calculatePeerIP(ip string) (string, error) {
 	return fmt.Sprintf("%s.%s.%s.%d", parts[0], parts[1], parts[2], n), nil
 }
 
-func startContainerAndWait(spec *specs.Spec, conf *config.Config, cid string, waitStatus *unix.WaitStatus) subcommands.ExitStatus {
+func startContainerAndWait(spec *specs.Spec, conf *config.Config, cid string, checkedPasstBin sandbox.CheckedPasstBinary, waitStatus *unix.WaitStatus) subcommands.ExitStatus {
 	specutils.LogSpecDebug(spec, conf.OCISeccomp)
 
 	out, err := json.Marshal(spec)
@@ -844,10 +859,11 @@ func startContainerAndWait(spec *specs.Spec, conf *config.Config, cid string, wa
 	}
 
 	containerArgs := container.Args{
-		ID:        cid,
-		Spec:      spec,
-		BundleDir: tmpDir,
-		Attached:  true,
+		ID:                 cid,
+		Spec:               spec,
+		BundleDir:          tmpDir,
+		Attached:           true,
+		CheckedPasstBinary: checkedPasstBin,
 	}
 
 	ct, err := container.New(conf, containerArgs)

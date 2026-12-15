@@ -495,21 +495,25 @@ func TestCheckPasstVersion(t *testing.T) {
 
 	t.Run("minimum release", func(t *testing.T) {
 		exe := useFakePasst(t, rolePasstVersion, childVersionEnv+"=2024_07_26.57a21d2")
-		if err := CheckPasstVersion(exe); err != nil {
+		got, err := CheckPasstVersion(exe)
+		if err != nil {
 			t.Errorf("CheckPasstVersion() = %v, want nil", err)
+		}
+		if got.Path() != exe {
+			t.Errorf("CheckPasstVersion().Path() = %q, want %q", got.Path(), exe)
 		}
 	})
 
 	t.Run("release before the minimum", func(t *testing.T) {
 		exe := useFakePasst(t, rolePasstVersion, childVersionEnv+"=2024_06_24.1ee2eca")
-		err := CheckPasstVersion(exe)
+		_, err := CheckPasstVersion(exe)
 		if err == nil || !strings.Contains(err.Error(), "upgrade passt") || !strings.Contains(err.Error(), wantMin) {
 			t.Errorf("CheckPasstVersion() = %v, want error containing %q and %q", err, "upgrade passt", wantMin)
 		}
 	})
 
 	t.Run("version command fails", func(t *testing.T) {
-		err := CheckPasstVersion(useFakePasst(t, rolePasstVersion))
+		_, err := CheckPasstVersion(useFakePasst(t, rolePasstVersion))
 		if err == nil || !strings.Contains(err.Error(), "--version failed") || !strings.Contains(err.Error(), "fake passt: no version") {
 			t.Errorf("CheckPasstVersion() = %v, want error containing %q and %q", err, "--version failed", "fake passt: no version")
 		}
@@ -517,7 +521,7 @@ func TestCheckPasstVersion(t *testing.T) {
 
 	t.Run("long output", func(t *testing.T) {
 		long := strings.Repeat("x", 16*maxPasstVersionBytes)
-		err := CheckPasstVersion(useFakePasst(t, rolePasstVersion, childVersionEnv+"="+long))
+		_, err := CheckPasstVersion(useFakePasst(t, rolePasstVersion, childVersionEnv+"="+long))
 		if err == nil || !strings.Contains(err.Error(), "cannot read the release date") || !strings.Contains(err.Error(), wantMin) {
 			t.Fatalf("CheckPasstVersion() = %v, want error containing %q and %q", err, "cannot read the release date", wantMin)
 		}
@@ -531,14 +535,14 @@ func TestCheckPasstVersion(t *testing.T) {
 		passtVersionTimeout = 250 * time.Millisecond
 		t.Cleanup(func() { passtVersionTimeout = old })
 
-		err := CheckPasstVersion(useFakePasst(t, rolePasstVersion, childVersionEnv+"="+fakePasstVersionHang))
+		_, err := CheckPasstVersion(useFakePasst(t, rolePasstVersion, childVersionEnv+"="+fakePasstVersionHang))
 		if err == nil || !strings.Contains(err.Error(), "timed out") {
 			t.Errorf("CheckPasstVersion() = %v, want error containing %q", err, "timed out")
 		}
 	})
 
 	t.Run("unknown version includes stderr", func(t *testing.T) {
-		err := CheckPasstVersion(useFakePasst(t, rolePasstVersion, childVersionEnv+"=unknown"))
+		_, err := CheckPasstVersion(useFakePasst(t, rolePasstVersion, childVersionEnv+"=unknown"))
 		if err == nil || !strings.Contains(err.Error(), "cannot read the release date") || !strings.Contains(err.Error(), "passt unknown") || !strings.Contains(err.Error(), "fake passt: warning") {
 			t.Errorf("CheckPasstVersion() = %v, want error containing release-date error, stdout, and stderr", err)
 		}
@@ -547,7 +551,7 @@ func TestCheckPasstVersion(t *testing.T) {
 	t.Run("pty fallback for buffered stdout", func(t *testing.T) {
 		requirePTMX(t)
 		exe := useFakePasst(t, rolePasstVersion, childVersionPTYOnlyEnv+"=1", childVersionEnv+"=0.0~git20250503.587980c-2+deb13u1")
-		if err := CheckPasstVersion(exe); err != nil {
+		if _, err := CheckPasstVersion(exe); err != nil {
 			t.Errorf("CheckPasstVersion() = %v, want nil", err)
 		}
 	})
@@ -555,7 +559,7 @@ func TestCheckPasstVersion(t *testing.T) {
 	t.Run("pty fallback rejects old release", func(t *testing.T) {
 		requirePTMX(t)
 		exe := useFakePasst(t, rolePasstVersion, childVersionPTYOnlyEnv+"=1", childVersionEnv+"=2024_06_24.1ee2eca")
-		err := CheckPasstVersion(exe)
+		_, err := CheckPasstVersion(exe)
 		if err == nil || !strings.Contains(err.Error(), "upgrade passt") || !strings.Contains(err.Error(), wantMin) {
 			t.Errorf("CheckPasstVersion() = %v, want error containing %q and %q", err, "upgrade passt", wantMin)
 		}
@@ -564,7 +568,7 @@ func TestCheckPasstVersion(t *testing.T) {
 	t.Run("pty fallback rejects empty output", func(t *testing.T) {
 		requirePTMX(t)
 		exe := useFakePasst(t, rolePasstVersion, childVersionPTYOnlyEnv+"=1", childVersionEnv+"="+fakePasstVersionEmpty)
-		err := CheckPasstVersion(exe)
+		_, err := CheckPasstVersion(exe)
 		if err == nil || !strings.Contains(err.Error(), "cannot read the release date") || !strings.Contains(err.Error(), wantMin) || !strings.Contains(err.Error(), "--version: \"\"") || strings.Contains(err.Error(), "fake passt: warning") {
 			t.Errorf("CheckPasstVersion() = %v, want error from empty PTY output containing %q and %q without socket stderr", err, "cannot read the release date", wantMin)
 		}
@@ -574,7 +578,7 @@ func TestCheckPasstVersion(t *testing.T) {
 		requirePTMX(t)
 		long := strings.Repeat("x", 16*maxPasstVersionBytes)
 		exe := useFakePasst(t, rolePasstVersion, childVersionPTYOnlyEnv+"=1", childVersionEnv+"="+long)
-		err := CheckPasstVersion(exe)
+		_, err := CheckPasstVersion(exe)
 		if err == nil || !strings.Contains(err.Error(), "cannot read the release date") || !strings.Contains(err.Error(), wantMin) {
 			t.Fatalf("CheckPasstVersion() = %v, want error containing %q and %q", err, "cannot read the release date", wantMin)
 		}
@@ -590,7 +594,7 @@ func TestCheckPasstVersion(t *testing.T) {
 		t.Cleanup(func() { passtVersionTimeout = old })
 
 		exe := useFakePasst(t, rolePasstVersion, childVersionPTYOnlyEnv+"=1", childVersionEnv+"="+fakePasstVersionHang)
-		err := CheckPasstVersion(exe)
+		_, err := CheckPasstVersion(exe)
 		if err == nil || !strings.Contains(err.Error(), "timed out") {
 			t.Errorf("CheckPasstVersion() = %v, want error containing %q", err, "timed out")
 		}
@@ -631,26 +635,40 @@ func TestCreateSandboxProcessChecksPasstVersion(t *testing.T) {
 		minVersion = childVersionEnv + "=2024_07_26.57a21d2"
 	)
 	for _, tc := range []struct {
-		name        string
-		version     string
-		network     config.NetworkType
-		wantOld     bool
-		wantSetPath bool
+		name         string
+		version      string
+		network      config.NetworkType
+		checkedSame  bool
+		checkedOther string
+		wantOld      bool
+		wantSetPath  bool
 	}{
 		{name: "old passt", version: oldVersion, network: config.NetworkSandbox, wantOld: true},
 		{name: "supported passt", version: minVersion, network: config.NetworkSandbox, wantSetPath: true},
 		{name: "old passt without passt mode", version: oldVersion, network: config.NetworkNone},
+		{name: "already checked passt skips version check", version: oldVersion, network: config.NetworkSandbox, checkedSame: true, wantSetPath: true},
+		{name: "different checked passt still checks version", version: oldVersion, network: config.NetworkSandbox, checkedOther: "/other/passt", wantOld: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			conf := passtTestConf()
 			conf.Network = tc.network
 			conf.RootDir = t.TempDir()
 			conf.PasstBinary = useFakePasst(t, rolePasstVersion, tc.version)
+			var checked CheckedPasstBinary
+			if tc.checkedSame {
+				checked = CheckedPasstBinary{path: conf.PasstBinary}
+			} else if tc.checkedOther != "" {
+				checked = CheckedPasstBinary{path: tc.checkedOther}
+			}
 			s := &Sandbox{ID: "test-create-passt"}
 			// The test sidecar directory has no sentry binary, so
 			// createSandboxProcess fails after the passt check without starting
 			// a sandbox process.
-			err := s.createSandboxProcess(conf, &Args{ID: s.ID, Spec: &specs.Spec{Process: &specs.Process{}}})
+			err := s.createSandboxProcess(conf, &Args{
+				ID:                 s.ID,
+				Spec:               &specs.Spec{Process: &specs.Process{}},
+				CheckedPasstBinary: checked,
+			})
 			if err == nil {
 				t.Fatal("createSandboxProcess() succeeded, want error")
 			}
