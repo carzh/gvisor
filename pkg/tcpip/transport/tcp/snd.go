@@ -145,13 +145,13 @@ type sender struct {
 	// for zero receive window.
 	//
 	// +checklocks:ep.mu
-	zeroWindowProbing bool `state:"nosave"`
+	zeroWindowProbing bool
 
 	// unackZeroWindowProbes is the number of unacknowledged zero
 	// window probes.
 	//
 	// +checklocks:ep.mu
-	unackZeroWindowProbes uint32 `state:"nosave"`
+	unackZeroWindowProbes uint32
 
 	// writeNext is the next segment to write that hasn't already been
 	// written, i.e. the first payload starting at SND.NXT.
@@ -180,9 +180,6 @@ type sender struct {
 
 	// maxRetries is the maximum permitted retransmissions.
 	maxRetries uint32
-
-	// gso is set if generic segmentation offload is enabled.
-	gso bool
 
 	// state is the current state of congestion control for this endpoint.
 	state tcpip.CongestionControlState
@@ -311,14 +308,13 @@ func initSender(ep *Endpoint, iss, irs seqnum.Value, sndWnd seqnum.Size, mss uin
 			RTO: 1 * time.Second,
 		},
 		smallSegmentEnd: iss + 1,
-		gso:             ep.gso.Type != stack.GSONone,
 		writeList: protectedWriteList{
 			set: make(map[*segment]struct{}),
 		},
 	}
 
-	if ep.snd.gso {
-		ep.snd.ep.gso.MSS = uint16(maxPayloadSize)
+	if ep.gso.Type != stack.GSONone {
+		ep.gso.MSS = uint16(maxPayloadSize)
 	}
 
 	ep.snd.cc = ep.snd.initCongestionControl(ep.cc)
@@ -415,7 +411,7 @@ func (s *sender) updateMaxPayloadSize(mtu, count int) {
 
 	oldMSS := s.MaxPayloadSize
 	s.MaxPayloadSize = m
-	if s.gso {
+	if s.ep.gso.Type != stack.GSONone {
 		s.ep.gso.MSS = uint16(m)
 	}
 
@@ -759,7 +755,7 @@ func (s *sender) splitSeg(seg *segment, size int) {
 	// ref: net/ipv4/tcp_output.c::tcp_write_xmit(), tcp_mss_split_point()
 	// ref: net/ipv4/tcp_output.c::tcp_write_wakeup(), tcp_snd_wnd_test()
 	if seg.payloadSize() > s.MaxPayloadSize {
-		seg.flags ^= header.TCPFlagPsh
+		seg.flags &^= header.TCPFlagPsh
 	}
 	seg.pkt.Data().CapLength(size)
 }
@@ -1144,7 +1140,7 @@ func (s *sender) postXmit(dataSent bool, shouldScheduleProbe bool) {
 // +checklocksexclude:s.rtt.rttMutex
 func (s *sender) sendData() {
 	limit := s.MaxPayloadSize
-	if s.gso {
+	if s.ep.gso.Type != stack.GSONone {
 		limit = int(s.ep.gso.MaxSize - header.TCPTotalHeaderMaximumSize - 1)
 	}
 	end := s.SndUna.Add(s.SndWnd)
@@ -1945,6 +1941,26 @@ func (s *sender) sendEmptyAck(seq seqnum.Value, sackBlocks []header.SACKBlock) t
 	s.ackTimer.disable()
 	s.ep.rcv.ackFlags = 0
 	return nil
+}
+
+// sendAckProbe sends a dataless ACK with sequence number SND.UNA-1. The peer
+// cannot accept it, so it replies with its current ACK and window, unless it
+// rate-limits such replies. A peer that checks the sequence number before it
+// processes the ACK field drops the probe without reading its ACK, window and
+// SACK fields, so the probe does not change what the receiver acknowledged or
+// advertised. Like any ACK, the probe counts as a send for the idle restart
+// check. The probe is not counted as a zero-window probe, so a lost probe does
+// not use up a retry. A reply from a peer with a zero window shows that the
+// peer is alive, so it counts as the answer to an unanswered zero-window probe.
+//
+// +checklocks:s.ep.mu
+func (s *sender) sendAckProbe() {
+	s.LastSendTime = s.ep.stack.Clock().NowMonotonic()
+	r := s.ep.rcv
+	// Round up, so that a peer that reads the window of a segment that it
+	// cannot accept does not see the right edge of the window retract.
+	wnd := min((r.currentWindow()+1<<r.RcvWndScale-1)>>r.RcvWndScale, math.MaxUint16)
+	s.ep.sendEmptyRaw(header.TCPFlagAck, s.SndUna-1, r.RcvNxt, wnd, nil /* sackBlocks */)
 }
 
 // maybeSendOutOfWindowAck sends an ACK if we are not being rate limited

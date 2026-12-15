@@ -116,7 +116,7 @@ Annotation                                | Description                         
 `dev.gvisor.internal.fscheckpoint.path`   | Directory where filesystem checkpoint files are written. Required to enable.                                | (required)
 `dev.gvisor.internal.fscheckpoint.enable` | Per-container; creates a writable `/proc/gvisor/fscheckpoint` so the workload can trigger an FS checkpoint. | `false`
 `dev.gvisor.internal.fscheckpoint.resume` | Keep the sandbox running after the filesystem checkpoint (analogous to `--leave-running`).                  | `false`
-`dev.gvisor.internal.fscheckpoint.direct` | Use `O_DIRECT` for filesystem checkpoint I/O. Needs the `--checkpointable=directio` runsc flag.             | `false`
+`dev.gvisor.internal.fscheckpoint.direct` | Use `O_DIRECT` for filesystem checkpoint I/O.                                                               | `false`
 `dev.gvisor.internal.fscheckpoint.paths`  | Comma-separated list of paths inside the containers to snapshot. Format: `[container_id:]path`.             | `/` (all containers)
 
 ### Triggering and waiting via `/proc/gvisor/fscheckpoint`

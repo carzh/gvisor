@@ -338,11 +338,6 @@ func TestInvalidFlags(t *testing.T) {
 			error: "invalid host fifo",
 		},
 		{
-			name:  "checkpointable",
-			value: "invalid",
-			error: "invalid checkpointable value",
-		},
-		{
 			name:  "overlay2",
 			value: "root:/tmp",
 			error: "unexpected medium: \"/tmp\"",
@@ -376,6 +371,11 @@ func TestInvalidFlags(t *testing.T) {
 			name:  "netgofer",
 			value: "invalid",
 			error: "invalid netgofer mode",
+		},
+		{
+			name:  "uts-namespace-policy",
+			value: "invalid",
+			error: "invalid UTS namespace policy",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

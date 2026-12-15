@@ -92,10 +92,7 @@ filesystem containing the pages file supports it. `--direct-io=on` always uses
 `O_DIRECT` and `--direct-io=off` always reads through the page cache.
 
 `runsc checkpoint --direct` likewise uses `O_DIRECT` when writing the pages
-file. The sandbox must start with the `--checkpointable=directio` runsc flag for
-that. The seccomp filter of the sandbox allows the Linux AIO system calls only
-with this flag. The same applies to `runsc fscheckpoint --direct` and to the
-`direct` checkpoint annotations.
+file.
 
 ### Background Restore
 

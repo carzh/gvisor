@@ -20,7 +20,6 @@ import (
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/seccomp"
 	"gvisor.dev/gvisor/pkg/seccomp/precompiledseccomp"
-	"gvisor.dev/gvisor/pkg/sentry/state/stateio"
 	"gvisor.dev/gvisor/pkg/tcpip/link/fdbased"
 )
 
@@ -201,6 +200,7 @@ var allowedSyscalls = seccomp.MakeSyscallRules(map[uintptr]seccomp.SyscallRule{
 	unix.SYS_MADVISE: seccomp.Or{
 		// `MADV_POPULATE_WRITE` is the most frequent.
 		seccomp.PerArg{seccomp.AnyValue{}, seccomp.AnyValue{}, seccomp.EqualTo(unix.MADV_POPULATE_WRITE)},
+		seccomp.PerArg{seccomp.AnyValue{}, seccomp.AnyValue{}, seccomp.EqualTo(unix.MADV_DONTNEED)},
 		seccomp.PerArg{seccomp.AnyValue{}, seccomp.AnyValue{}, seccomp.EqualTo(unix.MADV_FREE)},
 		seccomp.PerArg{seccomp.AnyValue{}, seccomp.AnyValue{}, seccomp.EqualTo(unix.MADV_HUGEPAGE)},
 		seccomp.PerArg{seccomp.AnyValue{}, seccomp.AnyValue{}, seccomp.EqualTo(unix.MADV_NOHUGEPAGE)},
@@ -319,19 +319,6 @@ var allowedSyscalls = seccomp.MakeSyscallRules(map[uintptr]seccomp.SyscallRule{
 	},
 })
 
-// madvDontNeedFilters returns a seccomp rule allowing madvise(MADV_DONTNEED),
-// which needs to be dynamically allowed on systems that do not support MADV_FREE
-// (which is used by the go runtime in lieu of MADV_DONTNEED).
-func madvDontNeedFilters() seccomp.SyscallRules {
-	return seccomp.MakeSyscallRules(map[uintptr]seccomp.SyscallRule{
-		unix.SYS_MADVISE: seccomp.PerArg{
-			seccomp.AnyValue{},
-			seccomp.AnyValue{},
-			seccomp.EqualTo(unix.MADV_DONTNEED),
-		},
-	})
-}
-
 func controlServerFilters(fd uint32) seccomp.SyscallRules {
 	return seccomp.MakeSyscallRules(map[uintptr]seccomp.SyscallRule{
 		unix.SYS_ACCEPT4: seccomp.PerArg{
@@ -339,28 +326,6 @@ func controlServerFilters(fd uint32) seccomp.SyscallRules {
 			seccomp.AnyValue{},
 			seccomp.AnyValue{},
 			seccomp.EqualTo(0), /* flags */
-		},
-	})
-}
-
-// checkpointAIOFilters contains the Linux AIO syscalls of checkpoint writes
-// to an `O_DIRECT` file.
-func checkpointAIOFilters() seccomp.SyscallRules {
-	return seccomp.MakeSyscallRules(map[uintptr]seccomp.SyscallRule{
-		unix.SYS_IO_SETUP: seccomp.PerArg{
-			seccomp.EqualTo(stateio.PagesFileFDDefaultMaxWrites), /* nr_events */
-		},
-		unix.SYS_IO_DESTROY: seccomp.MatchAll{},
-		unix.SYS_IO_GETEVENTS: seccomp.PerArg{
-			seccomp.AnyValue{}, /* ctx_id */
-			seccomp.AnyValue{}, /* min_nr */
-			seccomp.EqualTo(stateio.PagesFileFDDefaultMaxWrites), /* nr */
-			seccomp.AnyValue{}, /* events */
-			seccomp.EqualTo(0), /* timeout */
-		},
-		unix.SYS_IO_SUBMIT: seccomp.PerArg{
-			seccomp.AnyValue{}, /* ctx_id */
-			seccomp.LessThanOrEqual(stateio.PagesFileFDDefaultMaxWrites), /* nr */
 		},
 	})
 }
@@ -454,17 +419,6 @@ func hostFilesystemFilters(access HostFSAccess, vars precompiledseccomp.Values) 
 			seccomp.AnyValue{},
 			seccomp.AnyValue{},
 		},
-		unix.SYS_FREMOVEXATTR: seccomp.PerArg{
-			seccomp.NonNegativeFD{},
-			seccomp.AnyValue{},
-		},
-		unix.SYS_FSETXATTR: seccomp.PerArg{
-			seccomp.NonNegativeFD{},
-			seccomp.AnyValue{},
-			seccomp.AnyValue{},
-			seccomp.AnyValue{},
-			seccomp.AnyValue{},
-		},
 	})
 	if access < HostFSReadWriteExistingFiles {
 		return rules
@@ -485,6 +439,17 @@ func hostFilesystemFilters(access HostFSAccess, vars precompiledseccomp.Values) 
 			seccomp.EqualTo(procSelfFD),
 			seccomp.AnyValue{},
 			seccomp.AnyValue{},
+		},
+		unix.SYS_FREMOVEXATTR: seccomp.PerArg{
+			seccomp.NonNegativeFD{},
+			seccomp.AnyValue{},
+		},
+		unix.SYS_FSETXATTR: seccomp.PerArg{
+			seccomp.NonNegativeFD{},
+			seccomp.AnyValue{},
+			seccomp.AnyValue{},
+			seccomp.LessThanOrEqual(linux.XATTR_SIZE_MAX),
+			seccomp.BitsAllowlist(unix.XATTR_CREATE | unix.XATTR_REPLACE),
 		},
 	}))
 	if access < HostFSReadWrite {

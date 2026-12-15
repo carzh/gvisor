@@ -33,7 +33,6 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/prependable"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 	"gvisor.dev/gvisor/pkg/tcpip/tests/utils"
-	"gvisor.dev/gvisor/pkg/tcpip/testutil"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/icmp"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/udp"
 	"gvisor.dev/gvisor/pkg/waiter"
@@ -455,7 +454,7 @@ func TestReuseAddrAndBroadcast(t *testing.T) {
 		nicID     = 1
 		localPort = 9000
 	)
-	loopbackBroadcast := testutil.MustParse4("127.255.255.255")
+	loopbackBroadcast := netip.AddrFrom4([4]byte{127, 255, 255, 255})
 
 	tests := []struct {
 		name          string
@@ -593,6 +592,7 @@ func TestUDPAddRemoveMembershipSocketOption(t *testing.T) {
 		localAddr     netip.Prefix
 		rxUDP         func(*channel.Endpoint, netip.Addr, netip.Addr, []byte)
 		multicastAddr netip.Addr
+		withoutRoute  bool
 	}{
 		{
 			name:          "IPv4 unicast binding to unicast",
@@ -609,6 +609,15 @@ func TestUDPAddRemoveMembershipSocketOption(t *testing.T) {
 			remoteAddr:    utils.RemoteIPv6Addr,
 			localAddr:     utils.Ipv6Addr,
 			rxUDP:         rxIPv6UDP,
+		},
+		{
+			name:          "IPv6 without route",
+			multicastAddr: netip.MustParseAddr("ff02::1234"),
+			proto:         header.IPv6ProtocolNumber,
+			remoteAddr:    netip.MustParseAddr("fe80::2"),
+			localAddr:     netip.MustParsePrefix("fe80::1/64"),
+			rxUDP:         rxIPv6UDP,
+			withoutRoute:  true,
 		},
 	}
 
@@ -659,7 +668,7 @@ func TestUDPAddRemoveMembershipSocketOption(t *testing.T) {
 
 					// Set the route table so that UDP can find a NIC that is
 					// routable to the multicast address when the NIC isn't specified.
-					if !subTest.specifyNICID && !subTest.specifyNICAddr {
+					if !test.withoutRoute && !subTest.specifyNICID && !subTest.specifyNICAddr {
 						s.SetRouteTable([]tcpip.Route{
 							{
 								Destination: header.IPv6EmptySubnet,
@@ -721,6 +730,7 @@ func TestUDPAddRemoveMembershipSocketOption(t *testing.T) {
 					if err := ep.SetSockOpt(&removeOpt); err != nil {
 						t.Fatalf("ep.SetSockOpt(&%#v): %s", removeOpt, err)
 					}
+					test.rxUDP(e, test.remoteAddr, test.multicastAddr, data)
 					{
 						_, err := ep.Read(&buf, tcpip.ReadOptions{})
 						if _, ok := err.(*tcpip.ErrWouldBlock); !ok {
@@ -733,6 +743,52 @@ func TestUDPAddRemoveMembershipSocketOption(t *testing.T) {
 	}
 }
 
+func TestFindNICForMulticast(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		nicCount tcpip.NICID
+		want     tcpip.NICID
+	}{
+		{name: "eligible NICs", nicCount: 4, want: 3},
+		{name: "no eligible NIC", nicCount: 2, want: 0},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			s := stack.New(stack.Options{
+				NetworkProtocols: []stack.NetworkProtocolFactory{ipv6.NewProtocol},
+			})
+			defer s.Close()
+
+			// The lowest IDs belong to loopback and a disabled interface.
+			for nicID := tcpip.NICID(1); nicID <= test.nicCount; nicID++ {
+				var ep stack.LinkEndpoint
+				addr := netip.PrefixFrom(utils.Ipv6Addr.Addr(), 64)
+				if nicID == 1 {
+					ep = loopback.New()
+					addr = netip.PrefixFrom(header.IPv6Loopback, 128)
+				} else {
+					channelEP := channel.New(0, defaultMTU, "")
+					defer channelEP.Close()
+					ep = channelEP
+				}
+				if err := s.CreateNIC(nicID, ep); err != nil {
+					t.Fatalf("CreateNIC(%d, _): %s", nicID, err)
+				}
+				protoAddr := tcpip.ProtocolAddress{Protocol: header.IPv6ProtocolNumber, AddressWithPrefix: addr}
+				if err := s.AddProtocolAddress(nicID, protoAddr, stack.AddressProperties{}); err != nil {
+					t.Fatalf("AddProtocolAddress(%d, %+v, {}): %s", nicID, protoAddr, err)
+				}
+			}
+			if err := s.DisableNIC(2); err != nil {
+				t.Fatalf("DisableNIC(2): %s", err)
+			}
+
+			if got := s.FindNICForMulticast(header.IPv6ProtocolNumber); got != test.want {
+				t.Errorf("FindNICForMulticast(IPv6) = %d, want %d", got, test.want)
+			}
+		})
+	}
+}
+
 func TestAddMembershipInterfacePrecedence(t *testing.T) {
 	const nicID = 1
 	multicastAddr := netip.AddrFrom4([4]byte{224, 1, 2, 3})
@@ -740,7 +796,7 @@ func TestAddMembershipInterfacePrecedence(t *testing.T) {
 	// This address is nonsensical. If the precedence is correct, this should not
 	// matter, because ADD_IP_MEMBERSHIP should consider the interface index
 	// and use that before checking the address.
-	localAddr := netip.PrefixFrom(testutil.MustParse4("8.0.8.0"), 24)
+	localAddr := netip.PrefixFrom(netip.AddrFrom4([4]byte{8, 0, 8, 0}), 24)
 
 	s := stack.New(stack.Options{
 		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol, ipv6.NewProtocol},

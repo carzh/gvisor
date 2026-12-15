@@ -23,6 +23,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -37,10 +38,11 @@ import (
 
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"golang.org/x/sys/unix"
+
+	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/cleanup"
 	"gvisor.dev/gvisor/pkg/cpuid"
 	"gvisor.dev/gvisor/pkg/sentry/control/controlapi"
-	"gvisor.dev/gvisor/pkg/sentry/fscheckpoint"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/erofs"
 	"gvisor.dev/gvisor/pkg/sentry/state/checkpointfiles"
 	"gvisor.dev/gvisor/pkg/state"
@@ -220,18 +222,39 @@ func TestSignalUnkillablePolicyRestore(t *testing.T) {
 	}
 }
 
+// skipUnlessDirectIO skips the test if files in dir can't be opened with
+// O_DIRECT.
+func skipUnlessDirectIO(t *testing.T, dir string) {
+	t.Helper()
+	path := filepath.Join(dir, "direct-io-probe")
+	fd, err := unix.Open(path, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_DIRECT|unix.O_CLOEXEC, 0600)
+	if errors.Is(err, unix.EINVAL) {
+		t.Skipf("%q does not support O_DIRECT", dir)
+	}
+	if err != nil {
+		t.Fatalf("open(%q) failed: %v", path, err)
+	}
+	unix.Close(fd)
+	if err := os.Remove(path); err != nil {
+		t.Fatalf("os.Remove(%q) failed: %v", path, err)
+	}
+}
+
 // testCheckpointRestore creates a container that continuously writes successive
 // integers to a file. To test checkpoint and restore functionality, the
 // container is checkpointed and the last number printed to the file is
 // recorded. Then, it is restored in two new containers and the first number
 // printed from these containers is checked. Both should be the next consecutive
 // number after the last number from the checkpointed container.
-func testCheckpointRestore(t *testing.T, conf *config.Config, compression statefile.CompressionLevel, newSpecWithScript func(string) *specs.Spec, afterRestore ...func(*Container)) {
+func testCheckpointRestore(t *testing.T, conf *config.Config, opts sandbox.CheckpointOpts, newSpecWithScript func(string) *specs.Spec, afterRestore ...func(*Container)) {
 	dir, err := os.MkdirTemp(testutil.TmpDir(), "checkpoint-test")
 	if err != nil {
 		t.Fatalf("os.MkdirTemp failed: %v", err)
 	}
 	defer os.RemoveAll(dir)
+	if opts.Direct {
+		skipUnlessDirectIO(t, dir)
+	}
 	if err := os.Chmod(dir, 0777); err != nil {
 		t.Fatalf("error chmoding file: %q, %v", dir, err)
 	}
@@ -272,7 +295,7 @@ func testCheckpointRestore(t *testing.T, conf *config.Config, compression statef
 	}
 
 	// Checkpoint running container; save state into new file.
-	if err := cont.Checkpoint(conf, dir, sandbox.CheckpointOpts{Compression: compression}); err != nil {
+	if err := cont.Checkpoint(conf, dir, opts); err != nil {
 		t.Fatalf("error checkpointing container to empty file: %v", err)
 	}
 
@@ -385,81 +408,20 @@ func TestCheckpointRestore(t *testing.T) {
 	// Skip overlay because test requires writing to host file.
 	for name, conf := range configs(t, true /* noOverlay */) {
 		t.Run(name, func(t *testing.T) {
-			compressionLevels := []statefile.CompressionLevel{
-				statefile.CompressionLevelNone,
-				statefile.CompressionLevelFlateBestSpeed,
-			}
-			for _, compression := range compressionLevels {
-				t.Run(string(compression), func(t *testing.T) {
-					testCheckpointRestore(t, conf, compression, func(script string) *specs.Spec {
+			for _, opts := range []sandbox.CheckpointOpts{
+				{Compression: statefile.CompressionLevelNone},
+				{Compression: statefile.CompressionLevelFlateBestSpeed},
+				{Compression: statefile.CompressionLevelNone, Direct: true},
+			} {
+				name := string(opts.Compression)
+				if opts.Direct {
+					name += "-direct"
+				}
+				t.Run(name, func(t *testing.T) {
+					testCheckpointRestore(t, conf, opts, func(script string) *specs.Spec {
 						return testutil.NewSpecWithArgs("bash", "-c", script)
 					})
 				})
-			}
-		})
-	}
-}
-
-// TestDirectCheckpoint verifies that a checkpoint with `O_DIRECT` works only
-// in a sandbox that started with `--checkpointable=directio`.
-// Otherwise the checkpoint fails and the sandbox keeps running.
-// A sandbox with the `direct` checkpoint annotation starts only with the flag.
-func TestDirectCheckpoint(t *testing.T) {
-	for _, annotations := range []map[string]string{
-		{sentryapi.AnnotationCheckpointPath: makeTempDir(t, "image"), sentryapi.AnnotationCheckpointDirect: "true"},
-		{sentryapi.AnnotationFSCheckpointPath: makeTempDir(t, "image"), sentryapi.AnnotationFSCheckpointDirect: "true"},
-	} {
-		conf := testutil.TestConfig(t)
-		spec := testutil.NewSpecWithArgs("sleep", "1000")
-		spec.Annotations = annotations
-		cont, err := New(conf, Args{ID: testutil.RandomContainerID(), Spec: spec, BundleDir: setupBundle(t, conf, spec)})
-		if err == nil {
-			cont.Destroy()
-		}
-		if err == nil || !strings.Contains(err.Error(), "--checkpointable") {
-			t.Errorf("container creation with %v got error %v, want an error with --checkpointable", annotations, err)
-		}
-	}
-
-	probe, err := os.CreateTemp(testutil.TmpDir(), "direct")
-	if err != nil {
-		t.Fatalf("os.CreateTemp failed: %v", err)
-	}
-	probe.Close()
-	defer os.Remove(probe.Name())
-	probeFD, err := unix.Open(probe.Name(), unix.O_WRONLY|unix.O_DIRECT, 0)
-	if err != nil {
-		t.Skipf("no O_DIRECT in %q: %v", testutil.TmpDir(), err)
-	}
-	unix.Close(probeFD)
-
-	for _, checkpointable := range []config.Checkpointable{config.CheckpointableDefault, config.CheckpointableDirectIO} {
-		t.Run(checkpointable.String(), func(t *testing.T) {
-			conf := overlayTestConfig(t)
-			conf.Checkpointable = checkpointable
-			wantErr := checkpointable != config.CheckpointableDirectIO
-			spec := testutil.NewSpecWithArgs("sleep", "1000")
-			spec.Root.Readonly = false
-			cont := startContainer(t, conf, spec, setupBundle(t, conf, spec), nil /* mutateArgs */)
-			for _, tc := range []struct {
-				name       string
-				checkpoint func(imagePath string) error
-			}{
-				{"checkpoint", func(imagePath string) error {
-					return cont.Checkpoint(conf, imagePath, sandbox.CheckpointOpts{Direct: true, Resume: true, Compression: statefile.CompressionLevelNone})
-				}},
-				{"fscheckpoint", func(imagePath string) error {
-					return cont.FSSave(conf, imagePath, sandbox.FSSaveOpts{Direct: true, Paths: []string{fscheckpoint.AllTmpfsPath}})
-				}},
-			} {
-				if err := tc.checkpoint(makeTempDir(t, "image")); (err != nil) != wantErr {
-					t.Errorf("%s got error %v, want error: %t", tc.name, err, wantErr)
-				} else if err != nil && !strings.Contains(err.Error(), "--checkpointable") {
-					t.Errorf("%s got error %v, want an error with --checkpointable", tc.name, err)
-				}
-				if ws, err := execute(conf, cont, "/bin/true"); err != nil || ws.ExitStatus() != 0 {
-					t.Fatalf("sandbox does not run after %s: status %v, error %v", tc.name, ws, err)
-				}
 			}
 		})
 	}
@@ -1837,6 +1799,340 @@ func testCheckpointRestoreFileTypeChanged(t *testing.T, fileAccess config.FileAc
 	}
 }
 
+// TestCheckpointRestoreHostBoundUDS checks that a bound UDS works with C/R.
+func TestCheckpointRestoreHostBoundUDS(t *testing.T) {
+	chmodSocketFile := func(t *testing.T, socketPath string, _ *config.Config) {
+		if err := os.Chmod(socketPath, 0700); err != nil {
+			t.Fatalf("os.Chmod(%q) failed: %v", socketPath, err)
+		}
+	}
+	removeSocketFile := func(t *testing.T, socketPath string, _ *config.Config) {
+		if err := os.Remove(socketPath); err != nil {
+			t.Fatalf("os.Remove(%q) failed: %v", socketPath, err)
+		}
+	}
+	linkSocketFile := func(t *testing.T, socketPath string, _ *config.Config) {
+		if err := os.Link(socketPath, socketPath+"-link"); err != nil {
+			t.Fatalf("os.Link(%q, %q) failed: %v", socketPath, socketPath+"-link", err)
+		}
+	}
+	setSocketFileACL := func(t *testing.T, socketPath string, _ *config.Config) {
+		acl := buildACLXattr([]linux.PosixACLXattrEntry{
+			{Tag: linux.ACL_USER_OBJ, Perm: linux.ACL_READ | linux.ACL_WRITE, ID: linux.ACL_UNDEFINED_ID},
+			{Tag: linux.ACL_USER, Perm: linux.ACL_READ | linux.ACL_WRITE, ID: uint32(os.Getuid())},
+			{Tag: linux.ACL_GROUP_OBJ, ID: linux.ACL_UNDEFINED_ID},
+			{Tag: linux.ACL_MASK, Perm: linux.ACL_READ | linux.ACL_WRITE, ID: linux.ACL_UNDEFINED_ID},
+			{Tag: linux.ACL_OTHER, ID: linux.ACL_UNDEFINED_ID},
+		})
+		err := unix.Lsetxattr(socketPath, linux.XATTR_NAME_POSIX_ACL_ACCESS, acl, 0)
+		if errors.Is(err, unix.EOPNOTSUPP) {
+			t.Skipf("no ACL support at %q", socketPath)
+		}
+		if err != nil {
+			t.Fatalf("unix.Lsetxattr(%q) failed: %v", socketPath, err)
+		}
+	}
+	disallowHostUDSCreate := func(_ *testing.T, _ string, conf *config.Config) {
+		conf.HostUDS = config.HostUDSNone
+	}
+	for _, tc := range []struct {
+		name     string
+		directfs bool
+		// exclusiveFileAccess mounts the directory of the socket with
+		// exclusive file access.
+		exclusiveFileAccess bool
+		// inSandboxClient also runs a client in the container.
+		// The client connects to the socket path for each line that it sends.
+		inSandboxClient bool
+		// hardLink gives the socket file a second name in the container
+		// before the checkpoint. The checkpoint then fails.
+		hardLink bool
+		// beforeCheckpoint changes the socket file on the host before each
+		// checkpoint that stops the container.
+		beforeCheckpoint func(t *testing.T, socketPath string, conf *config.Config)
+		// wantCheckpointErr is an expected substring of the error of the
+		// checkpoint that follows `hardLink` or `beforeCheckpoint`.
+		// Empty means that each checkpoint succeeds.
+		wantCheckpointErr string
+		// beforeRestore changes the socket file or the restore configuration
+		// between checkpoint and restore.
+		beforeRestore func(t *testing.T, socketPath string, conf *config.Config)
+		// wantRestoreErr are expected substrings of the restore error.
+		// Empty/nil means restore succeeds.
+		wantRestoreErr []string
+		// wantMode is the mode of the socket file after restore.
+		// Zero means the mode before `beforeCheckpoint`.
+		wantMode os.FileMode
+	}{
+		{name: "lisafs"},
+		{name: "directfs", directfs: true},
+		{name: "lisafs-in-sandbox-client", inSandboxClient: true},
+		{name: "directfs-in-sandbox-client", directfs: true, inSandboxClient: true},
+		{name: "socket-file-removed", beforeRestore: removeSocketFile},
+		{name: "socket-file-hard-linked", hardLink: true, wantCheckpointErr: "hard links can't be saved"},
+		{
+			name:                "socket-file-hard-linked-exclusive-file-access",
+			exclusiveFileAccess: true,
+			hardLink:            true,
+			wantCheckpointErr:   "reachable at several paths",
+		},
+		{
+			name:              "socket-file-hard-linked-on-host-lisafs",
+			beforeCheckpoint:  linkSocketFile,
+			wantCheckpointErr: "hard links can't be saved",
+		},
+		{
+			name:              "socket-file-hard-linked-on-host-directfs",
+			directfs:          true,
+			beforeCheckpoint:  linkSocketFile,
+			wantCheckpointErr: "hard links can't be saved",
+		},
+		{
+			name:           "socket-file-hard-linked-on-host-before-restore",
+			beforeRestore:  linkSocketFile,
+			wantRestoreErr: []string{"host socket file has 2 hard links"},
+		},
+		{
+			name:             "socket-file-acl-directfs",
+			directfs:         true,
+			beforeCheckpoint: setSocketFileACL,
+			wantRestoreErr:   []string{"has an ACL"},
+		},
+		{
+			name:             "socket-file-mode-changed-then-removed",
+			beforeCheckpoint: chmodSocketFile,
+			beforeRestore:    removeSocketFile,
+			wantMode:         os.ModeSocket | 0700,
+		},
+		{
+			name:          "socket-file-mode-changed",
+			beforeRestore: chmodSocketFile,
+			wantMode:      os.ModeSocket | 0700,
+		},
+		{
+			name:                "socket-file-mode-changed-before-checkpoint-exclusive-file-access",
+			exclusiveFileAccess: true,
+			beforeCheckpoint:    chmodSocketFile,
+		},
+		{
+			name:                "socket-file-mode-changed-exclusive-file-access",
+			exclusiveFileAccess: true,
+			beforeRestore:       chmodSocketFile,
+		},
+		{
+			name: "socket-file-replaced",
+			beforeRestore: func(t *testing.T, socketPath string, conf *config.Config) {
+				removeSocketFile(t, socketPath, conf)
+				if err := os.WriteFile(socketPath, nil, 0666); err != nil {
+					t.Fatalf("os.WriteFile(%q) failed: %v", socketPath, err)
+				}
+			},
+			wantRestoreErr: []string{"file type validation failed"},
+		},
+		{
+			name:           "host-uds-create-not-allowed-lisafs",
+			beforeRestore:  disallowHostUDSCreate,
+			wantRestoreErr: []string{"cannot bind host socket", "operation not permitted"},
+		},
+		{
+			name:           "host-uds-create-not-allowed-directfs",
+			directfs:       true,
+			beforeRestore:  disallowHostUDSCreate,
+			wantRestoreErr: []string{"cannot bind host socket", "operation not permitted"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Socket paths are at most 108 bytes long, so use "/tmp" and not
+			// `testutil.TmpDir`.
+			dir, err := os.MkdirTemp("/tmp", "uds-test")
+			if err != nil {
+				t.Fatalf("os.MkdirTemp failed: %v", err)
+			}
+			t.Cleanup(func() { os.RemoveAll(dir) })
+			// The parent of the socket file is not the root of the mount.
+			socketDir := filepath.Join(dir, "sock")
+			for _, d := range []string{dir, socketDir} {
+				if err := os.MkdirAll(d, 0777); err != nil {
+					t.Fatalf("os.MkdirAll(%q) failed: %v", d, err)
+				}
+				if err := os.Chmod(d, 0777); err != nil {
+					t.Fatalf("os.Chmod(%q) failed: %v", d, err)
+				}
+			}
+			outputPath := filepath.Join(dir, "uds_output")
+			socketPath := filepath.Join(socketDir, "uds_socket")
+
+			app, err := testutil.FindFile("test/cmd/test_app/test_app")
+			if err != nil {
+				t.Fatal("error finding test_app:", err)
+			}
+			appArgs := []string{app, "uds", "--file", outputPath, "--socket", socketPath}
+			if !tc.inSandboxClient {
+				appArgs = append(appArgs, "--server-only")
+			}
+			spec := testutil.NewSpecWithArgs(appArgs...)
+			spec.Process.User = specs.User{
+				UID: uint32(os.Getuid()),
+				GID: uint32(os.Getgid()),
+			}
+			spec.Mounts = []specs.Mount{{
+				Type:        "bind",
+				Destination: dir,
+				Source:      dir,
+			}}
+			conf := testutil.TestConfig(t)
+			conf.DirectFS = tc.directfs
+			conf.HostUDS = config.HostUDSCreate
+			if tc.exclusiveFileAccess {
+				conf.FileAccessMounts = config.FileAccessExclusive
+			}
+			conf.Overlay2.Set("none")
+
+			bundleDir := setupBundle(t, conf, spec)
+
+			// sendFromHost connects to the socket from the host, sends `msg`,
+			// and waits until the container writes `msg` to the output file.
+			sendFromHost := func(msg string) {
+				t.Helper()
+				if err := testutil.Poll(func() error {
+					conn, err := net.Dial("unix", socketPath)
+					if err != nil {
+						return err
+					}
+					defer conn.Close()
+					_, err = conn.Write([]byte(msg))
+					return err
+				}, 30*time.Second); err != nil {
+					t.Fatalf("cannot send %q to %q: %v", msg, socketPath, err)
+				}
+				if err := waitForContent(outputPath, msg); err != nil {
+					t.Fatalf("container did not receive %q: %v", msg, err)
+				}
+			}
+
+			cont := startContainer(t, conf, spec, bundleDir, nil)
+			sendFromHost("start")
+
+			if tc.hardLink {
+				if ws, err := execute(conf, cont, "/bin/ln", socketPath, socketPath+"-link"); err != nil || ws != 0 {
+					t.Fatalf("ln in the container failed: %v, wait status %v", err, ws)
+				}
+			}
+			err = cont.Checkpoint(conf, checkpointDir(t), sandbox.CheckpointOpts{Compression: statefile.CompressionLevelDefault, Resume: true})
+			if tc.hardLink {
+				if err == nil || !strings.Contains(err.Error(), tc.wantCheckpointErr) {
+					t.Fatalf("checkpoint failed with %v, want an error with %q", err, tc.wantCheckpointErr)
+				}
+				// The container stays in service after a checkpoint with
+				// resume fails.
+				sendFromHost("resume")
+				return
+			}
+			if err != nil {
+				t.Fatalf("error checkpointing container with resume: %v", err)
+			}
+			sendFromHost("resume")
+
+			// The second iteration checkpoints an already-restored container.
+			for i := range 2 {
+				checkpointed, err := os.Lstat(socketPath)
+				if err != nil {
+					t.Fatalf("os.Lstat(%q) failed: %v", socketPath, err)
+				}
+				if tc.beforeCheckpoint != nil {
+					tc.beforeCheckpoint(t, socketPath, conf)
+				}
+				imageDir := checkpointDir(t)
+				err = cont.Checkpoint(conf, imageDir, sandbox.CheckpointOpts{Compression: statefile.CompressionLevelDefault})
+				if tc.wantCheckpointErr != "" {
+					if err == nil || !strings.Contains(err.Error(), tc.wantCheckpointErr) {
+						t.Fatalf("checkpoint failed with %v, want an error with %q", err, tc.wantCheckpointErr)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatalf("error checkpointing container: %v", err)
+				}
+				cont.Destroy()
+
+				restoreConf := *conf
+				if tc.beforeRestore != nil {
+					tc.beforeRestore(t, socketPath, &restoreConf)
+				}
+				cont = newContainer(t, &restoreConf, spec, bundleDir, nil)
+				if len(tc.wantRestoreErr) > 0 {
+					// Failing restore leaves the file at the socket path.
+					before, err := os.Lstat(socketPath)
+					if err != nil {
+						t.Fatalf("os.Lstat(%q) failed: %v", socketPath, err)
+					}
+					// We keep this FD open to force the filesystem to pick a new inode
+					// number (i.e. avoid inode reuse), so that we can then reliably
+					// compare with `os.SameFile` below.
+					pin, err := os.OpenFile(socketPath, unix.O_PATH|unix.O_NOFOLLOW, 0)
+					if err != nil {
+						t.Fatalf("os.OpenFile(%q) failed: %v", socketPath, err)
+					}
+					defer pin.Close()
+					err = cont.Restore(&restoreConf, imageDir, sandbox.DirectIOOff, false /* background */, nil /* networkArgs */)
+					if err == nil {
+						t.Fatalf("restore passed, want an error with %q", tc.wantRestoreErr)
+					}
+					for _, want := range tc.wantRestoreErr {
+						if !strings.Contains(err.Error(), want) {
+							t.Errorf("restore failed with %v, want an error with %q", err, want)
+						}
+					}
+					after, err := os.Lstat(socketPath)
+					if err != nil {
+						t.Fatalf("os.Lstat(%q) failed: %v", socketPath, err)
+					}
+					if !os.SameFile(before, after) {
+						t.Errorf("failed restore replaced the file at %q", socketPath)
+					}
+					return
+				}
+				if err := cont.Restore(&restoreConf, imageDir, sandbox.DirectIOOff, false /* background */, nil /* networkArgs */); err != nil {
+					t.Fatalf("error restoring container: %v", err)
+				}
+				sendFromHost(fmt.Sprintf("restore-%d", i))
+				// Restore marks each epoll interest as ready, so only the second
+				// connection proves that the host socket actually wakes the app.
+				sendFromHost(fmt.Sprintf("again-%d", i))
+				if tc.inSandboxClient {
+					before, err := os.ReadFile(outputPath)
+					if err != nil {
+						t.Fatalf("os.ReadFile(%q) failed: %v", outputPath, err)
+					}
+					if err := testutil.Poll(func() error {
+						after, err := os.ReadFile(outputPath)
+						if err != nil {
+							return err
+						}
+						if got := bytes.Count(after, []byte("\n")) - bytes.Count(before, []byte("\n")); got < 2 {
+							return fmt.Errorf("%d new lines in %q, want at least 2", got, outputPath)
+						}
+						return nil
+					}, 30*time.Second); err != nil {
+						t.Fatalf("client in the container cannot reach the socket after restore: %v", err)
+					}
+				}
+				restored, err := os.Lstat(socketPath)
+				if err != nil {
+					t.Fatalf("os.Lstat(%q) failed: %v", socketPath, err)
+				}
+				wantMode := checkpointed.Mode()
+				if tc.wantMode != 0 {
+					wantMode = tc.wantMode
+				}
+				if got := restored.Mode(); got != wantMode {
+					t.Errorf("socket file has mode %v after restore, want %v", got, wantMode)
+				}
+			}
+		})
+	}
+}
+
 // TestCheckpointRestoreEROFS does the checkpoint/restore test on each platform using
 // an EROFS image as the rootfs.
 func TestCheckpointRestoreEROFS(t *testing.T) {
@@ -1864,7 +2160,7 @@ func TestCheckpointRestoreEROFS(t *testing.T) {
 			// Skip overlay because test requires writing to host file.
 			for name, conf := range configs(t, true /* noOverlay */) {
 				t.Run(name, func(t *testing.T) {
-					testCheckpointRestore(t, conf, statefile.CompressionLevelDefault, func(script string) *specs.Spec {
+					testCheckpointRestore(t, conf, sandbox.CheckpointOpts{Compression: statefile.CompressionLevelDefault}, func(script string) *specs.Spec {
 						spec := testutil.NewSpecWithArgs("/busybox", "sh", "-c", script)
 						spec.Root = &specs.Root{
 							Path:     rootfsDir,
@@ -2903,13 +3199,15 @@ func TestMultiBundleSplitFSCheckpointRestore(t *testing.T) {
 		t.Skip("Checkpoint not supported")
 	}
 	for _, noRootContainer := range []bool{false, true} {
-		t.Run(fmt.Sprintf("noRootContainer=%t", noRootContainer), func(t *testing.T) {
-			testMultiBundleSplitFSCheckpointRestore(t, noRootContainer)
-		})
+		for _, direct := range []bool{false, true} {
+			t.Run(fmt.Sprintf("noRootContainer=%t/direct=%t", noRootContainer, direct), func(t *testing.T) {
+				testMultiBundleSplitFSCheckpointRestore(t, noRootContainer, direct)
+			})
+		}
 	}
 }
 
-func testMultiBundleSplitFSCheckpointRestore(t *testing.T, noRootContainer bool) {
+func testMultiBundleSplitFSCheckpointRestore(t *testing.T, noRootContainer, direct bool) {
 	const (
 		rootfsPrefix = "rootfs/"
 		fsPrefix     = "bundles/fs"
@@ -2921,6 +3219,10 @@ func testMultiBundleSplitFSCheckpointRestore(t *testing.T, noRootContainer bool)
 	setupTestRootDir(t, conf)
 	fsSaveDir := makeTempDir(t, "multi-bundle-fssave")
 	checkpointDir := makeTempDir(t, "multi-bundle-checkpoint")
+	if direct {
+		skipUnlessDirectIO(t, fsSaveDir)
+		skipUnlessDirectIO(t, checkpointDir)
+	}
 
 	tmpfsSourceDir := makeTempDir(t, "dur-source")
 	durFile := filepath.Join(durMount, "dur_marker")
@@ -2943,7 +3245,7 @@ func testMultiBundleSplitFSCheckpointRestore(t *testing.T, noRootContainer bool)
 
 	// Save an initial multi-bundle filesystem checkpoint while keeping the
 	// container running.
-	if err := sb.FSSave(conf, fsSaveDir, sandbox.FSSaveOpts{Paths: bundleSpecs}); err != nil {
+	if err := sb.FSSave(conf, fsSaveDir, sandbox.FSSaveOpts{Direct: direct, Paths: bundleSpecs}); err != nil {
 		t.Fatalf("error saving filesystem checkpoint: %v", err)
 	}
 	checkFSCheckpointFiles(t, fsSaveDir, rootfsPrefix)
@@ -2957,9 +3259,22 @@ func testMultiBundleSplitFSCheckpointRestore(t *testing.T, noRootContainer bool)
 	}
 
 	// Checkpoint with two bundles: rootfs and fs.
-	env.checkpoint(t, sb, checkpointDir, sandbox.CheckpointOpts{SplitFSCheckpointPaths: bundleSpecs})
+	opts := sandbox.CheckpointOpts{
+		Direct:                 direct,
+		SplitFSCheckpointPaths: bundleSpecs,
+	}
+	if direct {
+		// Have the Sentry write its own pages file too.
+		opts.Compression = statefile.CompressionLevelNone
+	}
+	env.checkpoint(t, sb, checkpointDir, opts)
 	checkFSCheckpointFiles(t, checkpointDir, rootfsPrefix)
 	checkFSCheckpointFiles(t, checkpointDir, fsPrefix)
+	if _, err := os.Stat(filepath.Join(checkpointDir, checkpointfiles.PagesFileName)); direct && err != nil {
+		t.Fatalf("checkpoint has no Sentry pages file: %v", err)
+	} else if !direct && !os.IsNotExist(err) {
+		t.Fatalf("checkpoint has a Sentry pages file (stat error: %v), want none", err)
+	}
 
 	rootfsDir := copyCheckpointFiles(t, checkpointDir, "isolated-rootfs", prefixedFSCheckpointFiles(rootfsPrefix))
 	durDir := copyCheckpointFiles(t, checkpointDir, "isolated-fs", append(prefixedFSCheckpointFiles(fsPrefix), sentryCheckpointFiles...))
@@ -3315,8 +3630,11 @@ func runAdjustedTSCTest(t *testing.T, conf *config.Config, count int, offsetCycl
 		t.Fatalf("error restoring second container: %v", err)
 	}
 
-	// Wait until the restored container has written at least one reading with the adjusted TSC.
-	if err := waitForFileLineCount(outputFile, len(preReadings1)+1); err != nil {
+	// The guest may have sampled the clock before checkpoint and written that
+	// reading after restore. It takes the next sample only after that write,
+	// so the second new reading is guaranteed to have been sampled after restore.
+	postRestoreIndex1 := len(preReadings1) + 1
+	if err := waitForFileLineCount(outputFile, postRestoreIndex1+1); err != nil {
 		t.Fatalf("failed to wait for post-first-restore output: %v", err)
 	}
 
@@ -3337,8 +3655,8 @@ func runAdjustedTSCTest(t *testing.T, conf *config.Config, count int, offsetCycl
 		t.Fatalf("error reading pre-second-checkpoint output: %v", err)
 	}
 	preReadings2 := parseClockReadings(t, preData2)
-	if len(preReadings2) <= len(preReadings1) {
-		t.Fatalf("expected readings after first restore, got total=%d pre1=%d", len(preReadings2), len(preReadings1))
+	if len(preReadings2) <= postRestoreIndex1 {
+		t.Fatalf("expected two readings after first restore, got total=%d pre1=%d", len(preReadings2), len(preReadings1))
 	}
 	lastPreReading2 := preReadings2[len(preReadings2)-1]
 
@@ -3378,23 +3696,24 @@ func runAdjustedTSCTest(t *testing.T, conf *config.Config, count int, offsetCycl
 	}
 
 	readings := parseClockReadings(t, data)
-	if len(readings) <= len(preReadings2) {
-		t.Fatalf("expected post-second-restore readings, got none (total %d, pre2 %d)", len(readings), len(preReadings2))
+	postRestoreIndex2 := len(preReadings2) + 1
+	if len(readings) <= postRestoreIndex2 {
+		t.Fatalf("expected two post-second-restore readings (total %d, pre2 %d)", len(readings), len(preReadings2))
 	}
 	assertMonotonicReadings(t, readings)
 
 	if offsetCycles > 0 {
-		firstPostReading1 := readings[len(preReadings1)]
+		postReading1 := readings[postRestoreIndex1]
 		wantMinTSC1 := lastPreReading1.tsc + offsetCycles
-		if firstPostReading1.tsc < wantMinTSC1 {
+		if postReading1.tsc < wantMinTSC1 {
 			t.Fatalf("RDTSC went backwards across first restore from host with higher TSC: pre+offset=%d, post=%d (delta=%d)",
-				wantMinTSC1, firstPostReading1.tsc, int64(firstPostReading1.tsc)-int64(wantMinTSC1))
+				wantMinTSC1, postReading1.tsc, int64(postReading1.tsc)-int64(wantMinTSC1))
 		}
 
-		firstPostReading2 := readings[len(preReadings2)]
-		if firstPostReading2.tsc < lastPreReading2.tsc {
+		postReading2 := readings[postRestoreIndex2]
+		if postReading2.tsc < lastPreReading2.tsc {
 			t.Fatalf("RDTSC went backwards across second restore: pre2=%d, post2=%d (delta=%d)",
-				lastPreReading2.tsc, firstPostReading2.tsc, int64(firstPostReading2.tsc)-int64(lastPreReading2.tsc))
+				lastPreReading2.tsc, postReading2.tsc, int64(postReading2.tsc)-int64(lastPreReading2.tsc))
 		}
 	}
 }

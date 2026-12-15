@@ -49,7 +49,6 @@ import (
 	"gvisor.dev/gvisor/pkg/log"
 	metricpb "gvisor.dev/gvisor/pkg/metric/metric_go_proto"
 	"gvisor.dev/gvisor/pkg/oomscore"
-	"gvisor.dev/gvisor/pkg/pinring"
 	"gvisor.dev/gvisor/pkg/prometheus"
 	"gvisor.dev/gvisor/pkg/sentry/control/controlapi"
 	"gvisor.dev/gvisor/pkg/sentry/devices/nvproxy/nvconf"
@@ -85,6 +84,14 @@ const (
 	// checkpointGCSOptsFileName is a file that may exist in an image-path
 	// directory that specifies options for storing checkpoint files in GCS.
 	checkpointGCSOptsFileName = "gcs_opts.json"
+
+	// The Go runtime sizes part of its thread pool by the processor
+	// count, so the OS threads present when early boot applies the
+	// sandbox's capabilities grow with GOMAXPROCS, and each capability
+	// call stops the world and signals every thread. The loader raises
+	// GOMAXPROCS to --cpu-num once early boot completes, so the cap
+	// covers that window only.
+	sentryBootstrapGOMAXPROCS = 8
 )
 
 func controlSocketName(id string) string {
@@ -358,8 +365,7 @@ type Args struct {
 	GoferFilestoreFiles []*os.File
 
 	// GoferMountConfs contains information about how the gofer mounts have been
-	// configured. The first entry is for rootfs and the following entries are
-	// for bind mounts in Spec.Mounts (in the same order).
+	// configured, in the order that [specutils.MountConfs] takes them.
 	GoferMountConfs specutils.GoferMountConfFlags
 
 	// MountHints provides extra information about containers mounts that apply
@@ -523,8 +529,17 @@ func (s *Sandbox) StartRoot(conf *config.Config, spec *specs.Spec) error {
 		return err
 	}
 	// Configure the network.
-	if err := s.setupNetwork(conn, pid, spec, conf, disableIPv6, false); err != nil {
+	linkFiles, err := s.setupNetwork(conn, pid, spec, conf, disableIPv6, false)
+	if err != nil {
 		return fmt.Errorf("setting up network: %w", err)
+	}
+	defer linkFiles.close()
+	args := sentryapi.StartRootArgs{CID: s.ID}
+	fdParkingSocket, waitFDParking := s.startFDParking(conf, spec, linkFiles)
+	defer waitFDParking()
+	if fdParkingSocket != nil {
+		defer fdParkingSocket.Close()
+		args.Files = []*os.File{fdParkingSocket}
 	}
 
 	registeredMetrics, err := waitRegisteredMetrics()
@@ -533,7 +548,7 @@ func (s *Sandbox) StartRoot(conf *config.Config, spec *specs.Spec) error {
 	}
 
 	// Send a message to the sandbox control server to start the root container.
-	if err := conn.Call(sentryapi.ContMgrRootContainerStart, &s.ID, nil); err != nil {
+	if err := conn.Call(sentryapi.ContMgrRootContainerStart, &args, nil); err != nil {
 		s.stopNetgofer()
 		return fmt.Errorf("starting root container: %w", err)
 	}
@@ -708,6 +723,7 @@ func (s *Sandbox) Restore(conf *config.Config, spec *specs.Spec, cid string, ima
 	}
 	defer conn.Close()
 
+	var linkFiles parkedFDs
 	if networkArgs == nil {
 		var disableIPv6 bool
 		disableIPv6, err = getDisableIPv6(spec)
@@ -716,10 +732,12 @@ func (s *Sandbox) Restore(conf *config.Config, spec *specs.Spec, cid string, ima
 		}
 		// Scrape the host network to get the network config and store it in the
 		// loader. The kernel will restore loaded network stack with this config.
-		if err := s.setupNetwork(conn, s.Pid.Load(), spec, conf, disableIPv6, true); err != nil {
+		if linkFiles, err = s.setupNetwork(conn, s.Pid.Load(), spec, conf, disableIPv6, true); err != nil {
 			return fmt.Errorf("setting up network: %w", err)
 		}
+		defer linkFiles.close()
 	} else {
+		linkFiles = slowLinkFiles(networkArgs)
 		if conf.Netgofer.Enabled() {
 			log.Warningf("Netgofer proxy is enabled (--netgofer=%s) but custom network args are provided for restore; netgofer will not be started", conf.Netgofer)
 		} else if s.PasstBinary != "" {
@@ -731,6 +749,13 @@ func (s *Sandbox) Restore(conf *config.Config, spec *specs.Spec, cid string, ima
 		if err := conn.Call(sentryapi.ContMgrSetNetworkArgs, networkArgs, nil); err != nil {
 			return fmt.Errorf("setting network args: %w", err)
 		}
+	}
+
+	fdParkingSocket, waitFDParking := s.startFDParking(conf, spec, linkFiles)
+	defer waitFDParking()
+	if fdParkingSocket != nil {
+		opt.HaveFDParkingSocket = true
+		opt.FilePayload.Files = slices.Insert(opt.FilePayload.Files, 0, fdParkingSocket)
 	}
 
 	registeredMetrics, err := waitRegisteredMetrics()
@@ -1146,8 +1171,8 @@ type sandboxProcessEnvOptions struct {
 func sandboxProcessEnv(conf *config.Config, opts sandboxProcessEnvOptions) []string {
 	var env []string
 	if conf.TestOnlyAllowRunAsCurrentUserWithoutChroot {
-		// --TESTONLY-unsafe-nonroot is set, so keep env.
-		env = os.Environ()
+		// --TESTONLY-unsafe-nonroot is set, so keep env, except `GOMAXPROCS`.
+		env = slices.DeleteFunc(os.Environ(), func(env string) bool { return strings.HasPrefix(env, "GOMAXPROCS=") })
 	} else {
 		// Setting cmd.Env = nil causes cmd to inherit the current process's env.
 		// Clear it, except for TMPDIR which must match the parent runsc process
@@ -1173,10 +1198,6 @@ func sentryGODEBUG(conf *config.Config) []string {
 	// of the process to keep GOMAXPROCS in sync with the limit. The sentry
 	// sets GOMAXPROCS itself, so do not hold a host FD that it does not need.
 	godebug := []string{"containermaxprocs=0"}
-	// Make the Go runtime release unused heap memory to the host with
-	// madvise(MADV_FREE) instead of madvise(MADV_DONTNEED). This allows
-	// us to tighten the seccomp filters by blocking MADV_DONTNEED entirely.
-	godebug = append(godebug, "madvdontneed=0")
 	// TODO(b/151157106): syscall tests fail by timeout if asyncpreemptoff
 	// isn't set.
 	if conf.Platform == "kvm" || conf.Platform == "slimvm" {
@@ -1354,16 +1375,6 @@ func (s *Sandbox) createSandboxProcess(conf *config.Config, args *Args) error {
 	donations.DonateAndClose("dev-io-fd", args.DevIOFile)
 	donations.DonateAndClose("gofer-filestore-fds", args.GoferFilestoreFiles...)
 	donations.DonateAndClose("mounts-fd", args.MountsFile)
-	var pinRing *os.File
-	if _, err := gvisorbinaries.FDParking.Path(); err != nil {
-		log.Warningf("PERF: Sidecar %q not found or usable (%v). This slows down gVisor sandbox teardown.", gvisorbinaries.FDParking.Name, err)
-	} else if ring, err := pinring.NewDisabledIOURing(); err != nil {
-		log.Warningf("PERF: Cannot create disabled io_uring ring: %v. This slows down gVisor sandbox teardown.", err)
-	} else {
-		pinRing = ring
-		defer pinRing.Close()
-		donations.Donate("pin-ring-fd", pinRing)
-	}
 	if err := donations.DonateLogFile("user-log-fd", args.UserLog, os.O_CREATE|os.O_WRONLY|os.O_APPEND, lfOpts); err != nil {
 		return err
 	}
@@ -1678,6 +1689,11 @@ func (s *Sandbox) createSandboxProcess(conf *config.Config, args *Args) error {
 		return err
 	}
 
+	// The GOMAXPROCS entry is appended once, after the CPU-discovery
+	// block, so paths that skip the block entirely (e.g. a rootless
+	// sandbox that continues without a cgroup) get the fallback cap too.
+	bootstrapProcs := max(1, min(runtime.NumCPU(), sentryBootstrapGOMAXPROCS))
+
 	cpuCgroup := s.CgroupJSON.Cgroup
 	if cpuCgroup == nil && conf.IgnoreCgroups {
 		cpuCgroup, err = cgroup.NewSelf()
@@ -1702,7 +1718,7 @@ func (s *Sandbox) createSandboxProcess(conf *config.Config, args *Args) error {
 			if s.CPULimits != nil {
 				cmd.Args = append(cmd.Args, "--lifecycle-cpu-num", strconv.Itoa(s.CPULimits.lifecycleCPUNum(cgCPUNum)))
 			}
-			cmd.Env = append(cmd.Env, "GOMAXPROCS="+strconv.Itoa(cpuNum))
+			bootstrapProcs = max(1, min(cpuNum, sentryBootstrapGOMAXPROCS))
 			if cpuQuota > 0 {
 				cmd.Args = append(cmd.Args, "--cpu-quota", strconv.FormatInt(cpuQuota, 10))
 			}
@@ -1711,6 +1727,7 @@ func (s *Sandbox) createSandboxProcess(conf *config.Config, args *Args) error {
 			}
 		}
 	}
+	cmd.Env = append(cmd.Env, "GOMAXPROCS="+strconv.Itoa(bootstrapProcs))
 
 	if s.CgroupJSON.Cgroup != nil {
 		memLimit, err := s.CgroupJSON.Cgroup.MemoryLimit()
@@ -1789,11 +1806,6 @@ func (s *Sandbox) createSandboxProcess(conf *config.Config, args *Args) error {
 	}
 	log.Infof("Sandbox started, PID: %d", cmd.Process.Pid)
 
-	if pinRing != nil {
-		if err := spawnFDParking(pinRing, cmd.Process.Pid); err != nil {
-			log.Warningf("PERF: Cannot spawn sidecar %q: %v. This slows down gVisor sandbox teardown.", gvisorbinaries.FDParking.Name, err)
-		}
-	}
 	return nil
 }
 
@@ -1813,43 +1825,6 @@ func donateProcUmounter(conf *config.Config, donations *donation.Agency) error {
 		return fmt.Errorf("cannot open %q: %w", p, err)
 	}
 	donations.DonateAndClose("proc-umounter-fd", f)
-	return nil
-}
-
-// spawnFDParking starts the runsc-fd-parking sidecar, which holds
-// `ring` until the sandbox process `pid` has exited and thus keeps the
-// sandbox from being the last ref holder of the FDs pinned into the ring.
-// See `//pkg/pinring` and `//runsc/fdparking`.
-func spawnFDParking(ring *os.File, pid int) error {
-	pidfd, err := unix.PidfdOpen(pid, 0)
-	if err != nil {
-		return fmt.Errorf("pidfd_open(%d): %w", pid, err)
-	}
-	defer unix.Close(pidfd)
-	devNull, err := os.Open(os.DevNull)
-	if err != nil {
-		return fmt.Errorf("cannot open %s: %w", os.DevNull, err)
-	}
-	defer devNull.Close()
-	parkingPid, err := gvisorbinaries.FDParking.ForkExec(gvisorbinaries.Options{
-		// FDs 3 (sandbox pidfd) and 4 (pin ring) are what the
-		// `//runsc/fdparking` binary expects.
-		Files: []uintptr{devNull.Fd(), devNull.Fd(), devNull.Fd(), uintptr(pidfd), ring.Fd()},
-		// The sidecar must outlive this process and not die with its session.
-		SysProcAttr: &unix.SysProcAttr{Setsid: true},
-	})
-	if err != nil {
-		return fmt.Errorf("cannot fork/exec: %w", err)
-	}
-	log.Infof("FD parking sidecar started, PID: %d", parkingPid)
-	go func() {
-		// Reap in case it does for some reason.
-		for {
-			if _, err := unix.Wait4(parkingPid, nil, 0, nil); err != unix.EINTR {
-				return
-			}
-		}
-	}()
 	return nil
 }
 
@@ -2957,15 +2932,6 @@ func (s *Sandbox) maybeStartCheckpointGoferAndGetSocket(conf *config.Config, cg 
 	return clientSockFile, nil
 }
 
-// checkDirectCheckpoint returns an error if a sandbox with `conf` refuses
-// checkpoint writes with `O_DIRECT`.
-func checkDirectCheckpoint(conf *config.Config) error {
-	if conf.Checkpointable != config.CheckpointableDirectIO {
-		return errors.New("the direct checkpoint annotation needs the --checkpointable=directio flag")
-	}
-	return nil
-}
-
 func (s *Sandbox) maybeConfigureSandboxProcessForWorkloadTriggerSave(conf *config.Config, args *Args, cmd *exec.Cmd, donations *donation.Agency) error {
 	path, err := sentryapi.GetAnnotationCheckpointPath(conf, args.Spec)
 	if err != nil {
@@ -2991,11 +2957,6 @@ func (s *Sandbox) maybeConfigureSandboxProcessForWorkloadTriggerSave(conf *confi
 		cmd.Args = append(cmd.Args, "-save-checkpoint-gofer")
 		log.Infof("Enabling workload-trigger saving to GCS via checkpoint gofer")
 	} else {
-		if direct && comp == statefile.CompressionLevelNone {
-			if err := checkDirectCheckpoint(conf); err != nil {
-				return err
-			}
-		}
 		files, err := createSaveFiles(path, direct, comp)
 		if err != nil {
 			return fmt.Errorf("failed to create auto save files: %w", err)
@@ -3032,13 +2993,7 @@ func (s *Sandbox) maybeConfigureSandboxProcessForWorkloadTriggerFSSave(conf *con
 		cmd.Args = append(cmd.Args, "-fs-save-checkpoint-gofer")
 		log.Infof("Enabling workload-trigger filesystem checkpoint saving to GCS via checkpoint gofer")
 	} else {
-		direct := sentryapi.GetAnnotationFSCheckpointDirect(args.Spec)
-		if direct {
-			if err := checkDirectCheckpoint(conf); err != nil {
-				return err
-			}
-		}
-		files, err := createFSCheckpointBundlesLocalFiles(path, bundles, direct)
+		files, err := createFSCheckpointBundlesLocalFiles(path, bundles, sentryapi.GetAnnotationFSCheckpointDirect(args.Spec))
 		if err != nil {
 			return fmt.Errorf("failed to create auto fs save files: %w", err)
 		}

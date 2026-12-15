@@ -135,7 +135,6 @@ func RegisterFlags(flagSet *flag.FlagSet) {
 	lifecycleCPUPolicy := DefaultSandboxLifecycleCPUPolicy
 	flagSet.Var(&lifecycleCPUPolicy, "sandbox-lifecycle-cpu-policy", "CPU limit of non-creation sandbox lifecycle operations: checkpoint, restore, and teardown (while the application is not running). Values: 'uncapped', '<N>m' (thousandths of a CPU, e.g. 2500m), '<N>x' (multiple of the OCI spec limit, e.g. 3.5x), or 'max(<value>,...)' for the largest of several values. 1x naturally means the OCI-spec-provided limit, and the limit never goes below it. Only applies when the OCI spec sets a CPU quota (`linux.resources.cpu.quota`, or `cpu.max` in `linux.resources.unified`), and only when `runsc` creates the sandbox cgroup itself; never to pods or pre-existing cgroups.")
 	flagSet.Var(RestoreSpecValidationEnforce.Ptr(), "restore-spec-validation", "how to handle spec validation during restore.")
-	flagSet.Var(CheckpointableDefault.Ptr(), "checkpointable", "kinds of checkpoint that the sandbox can take: default (without O_DIRECT), or directio (as default, and also 'checkpoint --direct', 'fscheckpoint --direct' and the direct checkpoint annotations).")
 	flagSet.Bool("systrap-disable-syscall-patching", false, "disables syscall patching when using the Systrap platform. May be necessary to use in case the workload uses the GS register, or uses ptrace within gVisor. Has significant performance implications and is only recommended when the sandbox is known to run otherwise-incompatible workloads. Only relevant for x86.")
 	flagSet.Bool("systrap-disable-fast-path", false, "unconditionally disables the Systrap fast path.")
 	flagSet.Bool("allow-suid", false, "allows ID elevation when executing binaries with the SUID/SGID bits set. The OCI --no-new-privileges flag continues to prevent ID elevation even when this flag is true.")
@@ -166,6 +165,7 @@ func RegisterFlags(flagSet *flag.FlagSet) {
 	flagSet.String("override-procs", "", "comma-separated list of proc files to override with stubs (e.g. kallsyms)")
 
 	flagSet.Bool("ignore-cgroups", false, "don't configure cgroups.")
+	flagSet.Var(UTSNamespacePolicyEnforce.Ptr(), "uts-namespace-policy", "how to handle a non-empty UTS namespace path in root container specs: enforce (default, reject joining an existing UTS namespace) or ignore (bypass check and use the sandbox's virtualized UTS namespace).")
 	flagSet.Var(inSandboxCgroupTypePtr(InSandboxCgroupV1), flagInSandboxCgroup, "cgroup setup to use inside the sandbox: v1 (default), v2.")
 	flagSet.Int("fdlimit", -1, "Specifies a limit on the number of host file descriptors that can be open. Applies separately to the sentry and gofer. Note: each file in the sandbox holds more than one host FD open.")
 	flagSet.Int("dcache", -1, "Set the global dentry cache size. This acts as a coarse-grained control on the number of host FDs simultaneously open by the sentry. If negative, per-mount caches are used.")

@@ -30,6 +30,7 @@ import (
 
 	"github.com/docker/docker/api/types/mount"
 	"golang.org/x/sys/unix"
+
 	"gvisor.dev/gvisor/pkg/test/dockerutil"
 	"gvisor.dev/gvisor/pkg/test/sandboxposture"
 	"gvisor.dev/gvisor/pkg/test/testutil"
@@ -214,6 +215,9 @@ func testSandboxPostureDocker(t *testing.T, conf *config.Config, runOpts dockeru
 	if !conf.IgnoreCgroups {
 		checkCgroupConfinement(t, pid, shimPID)
 	}
+	if conf.Network == config.NetworkSandbox && !conf.UseNetworkProxy() && conf.XDP.Mode == config.XDPModeOff {
+		checkLinkSocketsParked(t, pid)
+	}
 
 	// Check the threads a second time after forcing the sandbox to create more
 	// of them. The processes are backgrounded with their stdio redirected so
@@ -251,6 +255,64 @@ func checkThreads(t *testing.T, when string, pid int, p *sandboxposture.Posture)
 	}
 	t.Errorf("Sandbox %d has threads whose posture differs from the process's, %s:\n  %s",
 		pid, when, strings.Join(p.Threads.Divergences, "\n  "))
+}
+
+// openFiles returns the files that the FDs of the process in the /proc
+// directory `dir` refer to.
+func openFiles(dir string) map[string]bool {
+	files := make(map[string]bool)
+	entries, _ := os.ReadDir(filepath.Join(dir, "fd"))
+	for _, entry := range entries {
+		if file, err := os.Readlink(filepath.Join(dir, "fd", entry.Name())); err == nil {
+			files[file] = true
+		}
+	}
+	return files
+}
+
+// checkLinkSocketsParked requires that the FD parking sidecar of the sandbox
+// process `pid` holds every `AF_PACKET` socket that the sandbox process
+// holds.
+func checkLinkSocketsParked(t *testing.T, pid int) {
+	t.Helper()
+	// Columns: sk RefCnt Type Proto Iface R Rmem User Inode.
+	packet, err := os.ReadFile(procPath(strconv.Itoa(pid), "net", "packet"))
+	if err != nil {
+		t.Fatalf("Listing the packet sockets of sandbox %d: %v", pid, err)
+	}
+	// The network namespace can have packet sockets of other processes, such
+	// as dockerd's.
+	sandboxFiles := openFiles(procPath(strconv.Itoa(pid)))
+	var sockets []string
+	for _, line := range strings.Split(strings.TrimSpace(string(packet)), "\n")[1:] {
+		fields := strings.Fields(line)
+		if socket := fmt.Sprintf("socket:[%s]", fields[len(fields)-1]); sandboxFiles[socket] {
+			sockets = append(sockets, socket)
+		}
+	}
+	if len(sockets) == 0 {
+		t.Fatalf("Sandbox %d holds no packet socket", pid)
+	}
+	infos, _ := filepath.Glob(procPath("[0-9]*", "fdinfo", "3"))
+	for _, info := range infos {
+		data, err := os.ReadFile(info)
+		if err != nil || !strings.Contains(string(data), fmt.Sprintf("\nPid:\t%d\n", pid)) {
+			continue
+		}
+		dir := filepath.Dir(filepath.Dir(info))
+		exe, err := os.Readlink(filepath.Join(dir, "exe"))
+		if err != nil || filepath.Base(strings.TrimSuffix(exe, " (deleted)")) != "runsc-fd-parking" {
+			continue
+		}
+		held := openFiles(dir)
+		for _, socket := range sockets {
+			if !held[socket] {
+				t.Errorf("FD parking sidecar %s of sandbox %d does not hold %s; it holds %v", filepath.Base(dir), pid, socket, held)
+			}
+		}
+		return
+	}
+	t.Errorf("Sandbox %d has no FD parking sidecar to hold %v", pid, sockets)
 }
 
 // errNotYet is returned by a poll check that hasn't been satisfied.
@@ -416,27 +478,37 @@ func checkCgroupConfinement(t *testing.T, sandboxPID, root int) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	selfDir, err := pidCgroupPath(os.Getpid(), controller)
+	// Moving the test process can leave its original service cgroup empty.
+	// Run the probe in a child so the original cgroup stays populated.
+	exe, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
 	}
-	self := []byte(strconv.Itoa(os.Getpid()))
-	if err := os.WriteFile(filepath.Join(sandboxDir, "cgroup.procs"), self, 0); err != nil {
-		t.Fatalf("Joining the sandbox's cgroup %s: %v", sandboxDir, err)
+	cmd := exec.Command(exe, deviceCgroupProbe, sandboxDir, filepath.Join(t.TempDir(), "full"))
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Errorf("Checking the sandbox's device cgroup: %v\n%s", err, output)
+	} else if len(output) != 0 {
+		t.Logf("%s", output)
 	}
-	defer func() {
-		if err := os.WriteFile(filepath.Join(selfDir, "cgroup.procs"), self, 0); err != nil {
-			t.Fatalf("Leaving the sandbox's cgroup: %v", err)
-		}
-	}()
+}
+
+const deviceCgroupProbe = "probe-device-cgroup"
+
+func probeDeviceCgroup(dir, path string) error {
+	self := []byte(strconv.Itoa(os.Getpid()))
+	if err := os.WriteFile(filepath.Join(dir, "cgroup.procs"), self, 0); err != nil {
+		return fmt.Errorf("joining the sandbox's cgroup %s: %w", dir, err)
+	}
+
+	var problems []error
 	if f, err := os.Open("/dev/null"); err != nil {
-		t.Errorf("The sandbox's cgroup denies /dev/null: %v", err)
+		problems = append(problems, fmt.Errorf("the sandbox's cgroup denies /dev/null: %w", err))
 	} else {
 		f.Close()
 	}
-	path := filepath.Join(t.TempDir(), "full")
 	if err := unix.Mknod(path, unix.S_IFCHR|0600, int(unix.Mkdev(1, 7))); !errors.Is(err, unix.EPERM) {
-		t.Errorf("mknod of /dev/full in the sandbox's cgroup: got %v, want %v", err, unix.EPERM)
+		problems = append(problems, fmt.Errorf("mknod of /dev/full in the sandbox's cgroup: got %v, want %s", err, unix.EPERM))
 	}
 	for _, flags := range []int{unix.O_RDONLY, unix.O_WRONLY} {
 		fd, err := unix.Open("/dev/cpu_dma_latency", flags|unix.O_CLOEXEC, 0)
@@ -444,13 +516,14 @@ func checkCgroupConfinement(t *testing.T, sandboxPID, root int) {
 			unix.Close(fd)
 		}
 		if errors.Is(err, unix.ENOENT) {
-			t.Logf("/dev/cpu_dma_latency does not exist; not checking it")
+			fmt.Fprintln(os.Stderr, "/dev/cpu_dma_latency does not exist; not checking it")
 			break
 		}
 		if !errors.Is(err, unix.EPERM) {
-			t.Errorf("open(/dev/cpu_dma_latency, %#x) in the sandbox's cgroup: got %v, want %v", flags, err, unix.EPERM)
+			problems = append(problems, fmt.Errorf("open(/dev/cpu_dma_latency, %#x) in the sandbox's cgroup: got %v, want %s", flags, err, unix.EPERM))
 		}
 	}
+	return errors.Join(problems...)
 }
 
 // checkCgroupNamespaceRoot requires that the cgroup namespace of the process is

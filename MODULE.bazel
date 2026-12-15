@@ -8,6 +8,9 @@ bazel_dep(name = "gazelle", version = "0.51.3", repo_name = "bazel_gazelle")
 bazel_dep(name = "rules_license", version = "1.0.0")
 bazel_dep(name = "bazel_skylib", version = "1.9.2")
 bazel_dep(name = "buildifier_prebuilt", version = "8.5.1.4")
+
+bazel_dep(name = "cpplint", version = "2.0.2", dev_dependency = True)
+
 bazel_dep(name = "bazel_lib", version = "3.4.0")
 bazel_dep(name = "yq.bzl", version = "0.4.0")
 bazel_dep(name = "rules_pkg", version = "1.0.1")
@@ -19,6 +22,7 @@ bazel_dep(name = "libbpf", version = "1.7.0.bcr.1")
 bazel_dep(name = "rules_shell", version = "0.8.0")
 bazel_dep(name = "rules_qemu", version = "0.3.0")
 bazel_dep(name = "rules_foreign_cc", version = "0.16.0")
+bazel_dep(name = "with_cfg.bzl", version = "1.1.0")
 bazel_dep(name = "grpc", version = "1.84.0", repo_name = "com_github_grpc_grpc")
 
 # Select gRPC's c-ares configuration header without a shell.
@@ -58,6 +62,14 @@ single_version_override(
 )
 
 ### LLVM
+# TODO(https://github.com/hermeticbuild/hermetic-llvm/commit/c2688aeec):
+# Drop this patch once the musl mirrors are in a module release.
+single_version_override(
+    module_name = "llvm",
+    patch_strip = 1,
+    patches = ["//tools:llvm-musl-mirror.patch"],
+)
+
 # The NVIDIA ABI parser only inspects gVisor's supported CPU architectures.
 llvm_source = use_extension("@llvm//extensions:llvm.bzl", "llvm")
 use_repo(llvm_source, "llvm-project")
@@ -286,6 +298,19 @@ img_pull(
     registries = DOCKER_HUB_REGISTRIES,
     repository = "library/alpine",
     tag = "3.11.5",
+)
+
+img_pull(
+    name = "test_ubuntu",
+    digest = "sha256:64483f3496c1373bfd55348e88694d1c4d0c9b660dee6bfef5e12f43b9933b30",
+    layer_handling = "eager",
+    platforms = [
+        "linux/amd64",
+        "linux/arm64",
+    ],
+    registries = DOCKER_HUB_REGISTRIES,
+    repository = "library/ubuntu",
+    tag = "trusty",
 )
 
 # Both benchmark manifests come from the official alpine:3.24.3 index:

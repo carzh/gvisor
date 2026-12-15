@@ -278,6 +278,25 @@ func (e *Endpoint) Restore(s *stack.Stack) {
 			// drain all the segments in the queue after restore.
 			e.snd.corkTimer.enable(MinRTO)
 		}
+		// Rearm the retransmission timer, which also drives zero-window
+		// probing and stands in for any RACK timer that was pending at save.
+		if e.snd.writeNext != nil && e.snd.SndWnd == 0 {
+			e.snd.enableZeroWindowProbing()
+		} else if e.snd.SndUna != e.snd.SndNxt {
+			e.snd.resendTimer.enable(e.snd.RTO)
+		}
+		if e.snd.resendTimer.enabled() {
+			// The sender waits on the peer's ACKs, and ACKs that arrived
+			// after save are lost. A probe makes the peer reply with its
+			// current ACK and window, so the sender does not wait for the
+			// timer, which would resend data that the peer may already
+			// have and reset the congestion window. A peer in this stack
+			// drops segments until its own restore, so the probe is sent
+			// once all endpoints are restored.
+			e.protocol.mu.Lock()
+			e.protocol.restoreProbes = append(e.protocol.restoreProbes, e)
+			e.protocol.mu.Unlock()
+		}
 		e.rcv.delayedACK = e.protocol.delayedACKEnabled()
 		if e.rcv.RcvNxt != e.snd.MaxSentAck {
 			// Rearm the timer for an ACK that was delayed at save.
@@ -376,6 +395,19 @@ func (e *Endpoint) Restore(s *stack.Stack) {
 // +checklocksexclude:e.segmentQueue.mu
 func (e *Endpoint) Resume() {
 	e.segmentQueue.thaw()
+}
+
+// sendRestoreProbe sends an ACK probe to the peer if the endpoint is still
+// connected, has a route, and still waits on its peer. The retransmission timer
+// covers a probe that fails to send.
+//
+// +checklocksexclude:e.mu
+func (e *Endpoint) sendRestoreProbe() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.EndpointState().connected() && e.route != nil && e.snd.resendTimer.enabled() {
+		e.snd.sendAckProbe()
+	}
 }
 
 // requeueOnRestore re-adds the endpoint to its processor's run-queue if it has

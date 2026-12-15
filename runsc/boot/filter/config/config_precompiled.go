@@ -18,6 +18,7 @@ import (
 	"fmt"
 
 	"golang.org/x/sync/errgroup"
+
 	"gvisor.dev/gvisor/pkg/seccomp"
 	"gvisor.dev/gvisor/pkg/seccomp/precompiledseccomp"
 	"gvisor.dev/gvisor/pkg/sentry/devices/nvproxy/nvconf"
@@ -100,15 +101,6 @@ func optionsToPrecompile() ([]Options, error) {
 			none := opt
 			none.HostFS = HostFSNone
 			return []Options{readWrite, readWriteExistingFiles, readOnly, none}, nil
-		},
-
-		// Expand checkpoints with direct I/O vs not.
-		func(opt Options) ([]Options, error) {
-			directIOYes := opt
-			directIOYes.CheckpointDirectIO = true
-			directIONo := opt
-			directIONo.CheckpointDirectIO = false
-			return []Options{directIOYes, directIONo}, nil
 		},
 
 		// Expand NVProxy and its possible configurations.

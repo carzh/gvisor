@@ -412,9 +412,6 @@ type Config struct {
 	// exists, but is mostly idle. Not supported in rootless mode.
 	DirectFS bool `flag:"directfs"`
 
-	// Checkpointable tells which kinds of checkpoint the sandbox can take.
-	Checkpointable Checkpointable `flag:"checkpointable"`
-
 	// AppHugePages enables support for application huge pages.
 	AppHugePages bool `flag:"app-huge-pages"`
 
@@ -537,6 +534,10 @@ type Config struct {
 	// AllowRootfsTarAnnotation indicates whether the rootfs tar annotation
 	// should be allowed.
 	AllowRootfsTarAnnotation bool `flag:"allow-rootfs-tar-annotation"`
+
+	// UTSNamespacePolicy controls how non-empty UTS namespace paths in root
+	// container specs are handled.
+	UTSNamespacePolicy UTSNamespacePolicy `flag:"uts-namespace-policy"`
 
 	// ControlRPCStopTimeout is the grace period given to in-flight RPCs on
 	// the sandbox control (urpc) socket when the sandbox is shutting down.
@@ -1650,54 +1651,6 @@ func (o Overlay2) Medium() OverlayMedium {
 	return o.medium
 }
 
-// Checkpointable tells which kinds of checkpoint a sandbox can take.
-type Checkpointable int
-
-// Checkpointable values.
-const (
-	// CheckpointableDefault allows checkpoints without `O_DIRECT`.
-	CheckpointableDefault Checkpointable = iota
-
-	// CheckpointableDirectIO also allows checkpoints that write with
-	// `O_DIRECT`.
-	CheckpointableDirectIO
-)
-
-// Set implements flag.Value. Set(String()) should be idempotent.
-func (c *Checkpointable) Set(v string) error {
-	switch v {
-	case "default":
-		*c = CheckpointableDefault
-	case "directio":
-		*c = CheckpointableDirectIO
-	default:
-		return fmt.Errorf("invalid checkpointable value %q", v)
-	}
-	return nil
-}
-
-// Ptr returns a pointer to a copy of c.
-func (c Checkpointable) Ptr() *Checkpointable {
-	return &c
-}
-
-// Get implements flag.Getter.
-func (c *Checkpointable) Get() any {
-	return *c
-}
-
-// String implements flag.Value.
-func (c Checkpointable) String() string {
-	switch c {
-	case CheckpointableDefault:
-		return "default"
-	case CheckpointableDirectIO:
-		return "directio"
-	default:
-		panic(fmt.Sprintf("invalid checkpointable value %d", c))
-	}
-}
-
 // HostSettingsPolicy dictates how host settings should be handled.
 type HostSettingsPolicy int
 
@@ -2112,6 +2065,59 @@ func (m LandlockMode) String() string {
 		return "enabled"
 	default:
 		panic(fmt.Sprintf("invalid landlock mode %d", m))
+	}
+}
+
+// UTSNamespacePolicy dictates how a non-empty UTS namespace path in a root
+// container spec should be handled.
+type UTSNamespacePolicy int
+
+const (
+	// UTSNamespacePolicyEnforce rejects root container specs that specify a
+	// non-empty UTS namespace path, because runsc virtualizes UTS state and
+	// does not join host or external UTS namespaces.
+	UTSNamespacePolicyEnforce UTSNamespacePolicy = iota
+
+	// UTSNamespacePolicyIgnore ignores non-empty UTS namespace paths in root
+	// container specs and continues using the sandbox's virtualized UTS
+	// namespace. This is useful for runtimes like CRI-O that pin a new per-pod
+	// UTS namespace via pinns.
+	UTSNamespacePolicyIgnore
+)
+
+// Set implements flag.Value. Set(String()) should be idempotent.
+func (p *UTSNamespacePolicy) Set(v string) error {
+	switch v {
+	case "enforce":
+		*p = UTSNamespacePolicyEnforce
+	case "ignore":
+		*p = UTSNamespacePolicyIgnore
+	default:
+		return fmt.Errorf("invalid UTS namespace policy %q (must be one of: enforce, ignore)", v)
+	}
+	return nil
+}
+
+// Ptr returns a pointer to `p`.
+// Useful in flag declaration line.
+func (p UTSNamespacePolicy) Ptr() *UTSNamespacePolicy {
+	return &p
+}
+
+// Get implements flag.Get.
+func (p *UTSNamespacePolicy) Get() any {
+	return *p
+}
+
+// String implements flag.String.
+func (p UTSNamespacePolicy) String() string {
+	switch p {
+	case UTSNamespacePolicyEnforce:
+		return "enforce"
+	case UTSNamespacePolicyIgnore:
+		return "ignore"
+	default:
+		panic(fmt.Sprintf("invalid UTS namespace policy %d", p))
 	}
 }
 
