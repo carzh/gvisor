@@ -98,9 +98,10 @@ non-root user and explicitly specify the user namespace mappings within the OCI
 *   passt gives the sandbox no DNS server. The container `/etc/resolv.conf` must
     name a DNS server that the sandbox can reach, not a host loopback address
     such as `127.0.0.53`. For `runsc --rootless do`, runsc mounts a filtered
-    copy of the host `/etc/resolv.conf` (falling back to `8.8.8.8` when no
-    reachable IPv4 nameserver remains). A root from `--root` or `--erofs`
-    keeps its own `/etc/resolv.conf`.
+    copy of the host `/etc/resolv.conf`. If no reachable IPv4 nameserver
+    remains, runsc uses the systemd-resolved upstream servers in
+    `/run/systemd/resolve/resolv.conf`, or else `8.8.8.8`. A root from `--root`
+    or `--erofs` keeps its own `/etc/resolv.conf`.
 *   runsc requires passt `2024_07_26` or newer (the Ubuntu 24.04 package is
     older), because older releases accept UDP datagrams from other hosts on
     an active sandbox source port.

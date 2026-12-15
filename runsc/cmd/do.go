@@ -294,18 +294,11 @@ const maxResolvConfBytes = 64 << 10
 
 // readResolvConf returns the contents of the regular file at path.
 func readResolvConf(path string) (string, error) {
-	f, err := os.OpenFile(path, os.O_RDONLY|unix.O_NOCTTY|unix.O_NONBLOCK|unix.O_NOFOLLOW, 0)
+	f, err := specutils.OpenRegularFile(path)
 	if err != nil {
 		return "", err
 	}
 	defer f.Close()
-	fi, err := f.Stat()
-	if err != nil {
-		return "", err
-	}
-	if !fi.Mode().IsRegular() {
-		return "", fmt.Errorf("%q is not a regular file", path)
-	}
 	b, err := io.ReadAll(io.LimitReader(f, maxResolvConfBytes+1))
 	if err != nil {
 		return "", err
@@ -433,6 +426,8 @@ func (c *Do) setupRootlessNet(conf *config.Config, spec *specs.Spec, resolvePass
 	if err != nil {
 		return c.fallbackToHost(conf, err)
 	}
+	// createSandboxProcess checks the version again. This check lets do switch
+	// to host networking instead of failing.
 	if err := sandbox.CheckPasstVersion(passtBin); err != nil {
 		return c.fallbackToHost(conf, err)
 	}
@@ -459,10 +454,17 @@ func isHostRoot(path string) bool {
 	return err == nil && p == "/"
 }
 
+// systemdResolvedUpstream is the file in which systemd-resolved lists its
+// upstream DNS servers. The host /etc/resolv.conf then names only the
+// systemd-resolved stub, 127.0.0.53, which the sandbox cannot reach.
+const systemdResolvedUpstream = "/run/systemd/resolve/resolv.conf"
+
 // mountPasstResolvConf adds a read-only mount of a filtered copy of root's
-// /etc/resolv.conf (see passtResolvConf) to spec. It returns an error, and
-// adds no mount, if user mounts could redirect the new mount or root has no
-// readable regular file there.
+// /etc/resolv.conf (see passtResolvConf) to spec. If no nameserver in that
+// file is reachable, it uses root's systemdResolvedUpstream file instead, if
+// that file has one. It returns an error, and adds no mount, if user mounts
+// could redirect the new mount, root has no readable regular file at
+// /etc/resolv.conf, or the copy cannot be written.
 func mountPasstResolvConf(spec *specs.Spec, root string) (func(), error) {
 	resolved, symlinks, err := sandboxsetup.ResolveSymlinksWithHops(root, "/etc/resolv.conf")
 	if err != nil {
@@ -479,15 +481,45 @@ func mountPasstResolvConf(spec *specs.Spec, root string) (func(), error) {
 	if err != nil {
 		return nil, err
 	}
-	path, err := makeFile("/etc/resolv.conf", passtResolvConf(contents, passtEgressFilter()), spec)
+	filter := passtEgressFilter()
+	resolvConf, ok := passtResolvConf(contents, filter)
+	if !ok {
+		if upstream, err := readResolvConf(filepath.Join(root, systemdResolvedUpstream)); err == nil {
+			if upstreamConf, ok := passtResolvConf(upstream, filter); ok {
+				resolvConf = upstreamConf
+			}
+		}
+	}
+
+	// Keep the copy in a private directory, so that other host users cannot
+	// read it.
+	dir, err := os.MkdirTemp("", "runsc-do-resolv-")
 	if err != nil {
 		return nil, err
 	}
-	// Let non-root users in the sandbox read it, as they can read the host file.
-	if err := os.Chmod(path, 0644); err != nil {
-		log.Warningf("Failed to make %q readable: %v", path, err)
+	clean := func() {
+		if err := os.RemoveAll(dir); err != nil {
+			log.Warningf("Failed to remove %q: %v", dir, err)
+		}
 	}
-	return func() { tryRemove(path) }, nil
+	path := filepath.Join(dir, "resolv.conf")
+	if err := os.WriteFile(path, []byte(resolvConf), 0644); err != nil {
+		clean()
+		return nil, err
+	}
+	// Let non-root users in the sandbox read it, as they can read the host
+	// file. os.WriteFile applies the umask, so set the mode explicitly.
+	if err := os.Chmod(path, 0644); err != nil {
+		clean()
+		return nil, err
+	}
+	spec.Mounts = append(spec.Mounts, specs.Mount{
+		Source:      path,
+		Destination: "/etc/resolv.conf",
+		Type:        "bind",
+		Options:     []string{"ro"},
+	})
+	return clean, nil
 }
 
 // passtEgressFilter returns the egress filter that netgofer uses in passt
@@ -505,11 +537,11 @@ func passtEgressFilter() *egressfilter.Filter {
 // passtResolvConf builds /etc/resolv.conf contents for passt mode from
 // hostResolvConf. It keeps IPv4 nameservers that are reachable from the
 // sandbox (excluding the sandbox eth0 IP and addresses that filter rejects)
-// along with search, domain, and options lines. When no nameserver remains, it
-// falls back to plain "nameserver 8.8.8.8" without host search, domain, or
-// options lines (for example, host options such as trust-ad assume a local
-// trusted resolver).
-func passtResolvConf(hostResolvConf string, filter *egressfilter.Filter) string {
+// along with search, domain, and options lines, and returns true. When no
+// nameserver remains, it returns plain "nameserver 8.8.8.8" without host
+// search, domain, or options lines (for example, host options such as trust-ad
+// assume a local trusted resolver), and false.
+func passtResolvConf(hostResolvConf string, filter *egressfilter.Filter) (string, bool) {
 	var nameservers []string
 	var searchLines []string
 	var optionLines []string
@@ -553,7 +585,7 @@ func passtResolvConf(hostResolvConf string, filter *egressfilter.Filter) string 
 		}
 	}
 	if len(nameservers) == 0 {
-		return "nameserver 8.8.8.8\n"
+		return "nameserver 8.8.8.8\n", false
 	}
 	var b strings.Builder
 	for _, ns := range nameservers {
@@ -568,7 +600,7 @@ func passtResolvConf(hostResolvConf string, filter *egressfilter.Filter) string 
 		b.WriteString(opt)
 		b.WriteByte('\n')
 	}
-	return b.String()
+	return b.String(), true
 }
 
 func (c *Do) writeErr(format string, v ...any) {

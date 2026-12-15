@@ -27,6 +27,7 @@ import (
 
 	"github.com/google/go-cmp/cmp"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
+	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/runsc/config"
 	"gvisor.dev/gvisor/runsc/flag"
 	"gvisor.dev/gvisor/runsc/gofer/net/egressfilter"
@@ -72,9 +73,10 @@ func TestPasstResolvConf(t *testing.T) {
 	}
 
 	for _, tc := range []struct {
-		name string
-		in   string
-		want string
+		name   string
+		in     string
+		want   string
+		wantOK bool
 	}{
 		{
 			name: "loopback only falls back to 8.8.8.8 and drops search domain and options",
@@ -82,9 +84,10 @@ func TestPasstResolvConf(t *testing.T) {
 			want: "nameserver 8.8.8.8\n",
 		},
 		{
-			name: "non-loopback ipv4 kept and ipv6 link-local host-ip and guest-ip skipped",
-			in:   "nameserver ::1\nnameserver 169.254.169.254\nnameserver 192.168.122.1\nnameserver 10.0.2.15\nnameserver 1.1.1.1\nnameserver 8.8.4.4\n",
-			want: "nameserver 1.1.1.1\nnameserver 8.8.4.4\n",
+			name:   "non-loopback ipv4 kept and ipv6 link-local host-ip and guest-ip skipped",
+			in:     "nameserver ::1\nnameserver 169.254.169.254\nnameserver 192.168.122.1\nnameserver 10.0.2.15\nnameserver 1.1.1.1\nnameserver 8.8.4.4\n",
+			want:   "nameserver 1.1.1.1\nnameserver 8.8.4.4\n",
+			wantOK: true,
 		},
 		{
 			name: "malformed global ipv6 and ipv4-mapped loopback skipped",
@@ -92,22 +95,23 @@ func TestPasstResolvConf(t *testing.T) {
 			want: "nameserver 8.8.8.8\n",
 		},
 		{
-			name: "ipv4-mapped ipv6 kept and tabs and comments removed",
-			in:   "  search a.example   b.example # comment\r\ndomain sub.example ; semi\nnameserver\t::ffff:1.1.1.1 # quad1\noptions ndots:2 # opt\nsortlist 130.155.160.0\n",
-			want: "nameserver 1.1.1.1\nsearch a.example b.example\ndomain sub.example\noptions ndots:2\n",
+			name:   "ipv4-mapped ipv6 kept and tabs and comments removed",
+			in:     "  search a.example   b.example # comment\r\ndomain sub.example ; semi\nnameserver\t::ffff:1.1.1.1 # quad1\noptions ndots:2 # opt\nsortlist 130.155.160.0\n",
+			want:   "nameserver 1.1.1.1\nsearch a.example b.example\ndomain sub.example\noptions ndots:2\n",
+			wantOK: true,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := passtResolvConf(tc.in, filter); got != tc.want {
-				t.Errorf("passtResolvConf() = %q, want %q", got, tc.want)
+			if got, ok := passtResolvConf(tc.in, filter); got != tc.want || ok != tc.wantOK {
+				t.Errorf("passtResolvConf() = %q, %t, want %q, %t", got, ok, tc.want, tc.wantOK)
 			}
 		})
 	}
 
 	// Without a filter (host interface addresses unreadable), no host
 	// nameserver is known to pass netgofer, so only the fallback remains.
-	if got, want := passtResolvConf("nameserver 1.1.1.1\n", nil), "nameserver 8.8.8.8\n"; got != want {
-		t.Errorf("passtResolvConf(nil filter) = %q, want %q", got, want)
+	if got, ok := passtResolvConf("nameserver 1.1.1.1\n", nil); got != "nameserver 8.8.8.8\n" || ok {
+		t.Errorf("passtResolvConf(nil filter) = %q, %t, want %q, false", got, ok, "nameserver 8.8.8.8\n")
 	}
 }
 
@@ -134,7 +138,11 @@ func writeResolvConfRoot(t *testing.T, contents string) string {
 }
 
 func TestMountPasstResolvConf(t *testing.T) {
-	t.Run("mounts filtered copy and cleans up", func(t *testing.T) {
+	t.Run("mounts filtered copy in private directory and cleans up", func(t *testing.T) {
+		// The file must stay readable by non-root sandbox users under a
+		// restrictive umask.
+		oldMask := unix.Umask(0077)
+		t.Cleanup(func() { unix.Umask(oldMask) })
 		// The loopback nameserver is dropped.
 		root := writeResolvConfRoot(t, "nameserver 127.0.0.53\nnameserver 192.0.2.53\nsearch corp.example\n")
 		const want = "nameserver 192.0.2.53\nsearch corp.example\n"
@@ -155,10 +163,57 @@ func TestMountPasstResolvConf(t *testing.T) {
 		if string(got) != want {
 			t.Errorf("resolv.conf = %q, want %q", got, want)
 		}
+		for path, wantPerm := range map[string]os.FileMode{src: 0644, filepath.Dir(src): 0700} {
+			fi, err := os.Stat(path)
+			if err != nil {
+				t.Fatalf("os.Stat(%q) failed: %v", path, err)
+			}
+			if fi.Mode().Perm() != wantPerm {
+				t.Errorf("%q mode = %v, want permissions %v", path, fi.Mode(), wantPerm)
+			}
+		}
 
 		clean()
-		if _, err := os.Stat(src); !errors.Is(err, os.ErrNotExist) {
+		if _, err := os.Stat(filepath.Dir(src)); !errors.Is(err, os.ErrNotExist) {
 			t.Errorf("after clean(), stat err = %v, want os.ErrNotExist", err)
+		}
+	})
+
+	t.Run("systemd-resolved stub uses upstream servers", func(t *testing.T) {
+		const stub = "nameserver 127.0.0.53\nsearch stub.example\noptions edns0 trust-ad\n"
+		for _, tc := range []struct {
+			name     string
+			upstream string
+			want     string
+		}{
+			{name: "upstream file", upstream: "nameserver 192.0.2.53\nsearch corp.example\n", want: "nameserver 192.0.2.53\nsearch corp.example\n"},
+			{name: "loopback upstream", upstream: "nameserver 127.0.0.1\nsearch corp.example\n", want: "nameserver 8.8.8.8\n"},
+			{name: "no upstream file", want: "nameserver 8.8.8.8\n"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				root := writeResolvConfRoot(t, stub)
+				if tc.upstream != "" {
+					path := filepath.Join(root, systemdResolvedUpstream)
+					if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+						t.Fatalf("os.MkdirAll() failed: %v", err)
+					}
+					if err := os.WriteFile(path, []byte(tc.upstream), 0644); err != nil {
+						t.Fatalf("os.WriteFile() failed: %v", err)
+					}
+				}
+				spec := &specs.Spec{}
+				clean, err := mountPasstResolvConf(spec, root)
+				if err != nil {
+					t.Fatalf("mountPasstResolvConf() failed: %v", err)
+				}
+				defer clean()
+				if len(spec.Mounts) != 1 {
+					t.Fatalf("spec.Mounts = %+v, want 1 mount", spec.Mounts)
+				}
+				if got, err := os.ReadFile(spec.Mounts[0].Source); err != nil || string(got) != tc.want {
+					t.Errorf("resolv.conf = %q (err %v), want %q", got, err, tc.want)
+				}
+			})
 		}
 	})
 
