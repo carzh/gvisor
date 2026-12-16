@@ -79,17 +79,26 @@ func ResolveSymlinks(root, rel string) (string, error) {
 	return path, err
 }
 
+// ResolveSymlinksWithHops is like ResolveSymlinks, and also returns the
+// container-relative path of every symlink traversed along the way.
+func ResolveSymlinksWithHops(root, rel string) (string, []string, error) {
+	var symlinks []string
+	remaining := uint(255)
+	path, _, err := resolveSymlinksImpl(root, root, rel, &remaining, &symlinks)
+	return path, symlinks, err
+}
+
 // resolveSymlinks is like ResolveSymlinks. It also returns the Lstat result of
 // the resolved path, or nil if the path does not exist or is root.
 func resolveSymlinks(root, rel string) (string, os.FileInfo, error) {
 	remaining := uint(255)
-	return resolveSymlinksImpl(root, root, rel, &remaining)
+	return resolveSymlinksImpl(root, root, rel, &remaining, nil)
 }
 
 // resolveSymlinksImpl follows at most *remaining symlinks in total, so that
 // symlinks that name other symlinks several times cannot make it take
 // exponential time.
-func resolveSymlinksImpl(root, base, rel string, remaining *uint) (string, os.FileInfo, error) {
+func resolveSymlinksImpl(root, base, rel string, remaining *uint, symlinks *[]string) (string, os.FileInfo, error) {
 	var lastFI os.FileInfo
 	rel = filepath.Clean(rel)
 	for _, name := range strings.Split(rel, string(filepath.Separator)) {
@@ -121,6 +130,9 @@ func resolveSymlinksImpl(root, base, rel string, remaining *uint) (string, os.Fi
 				return "", nil, fmt.Errorf("too many symlinks to follow, path: %q", path)
 			}
 			*remaining--
+			if symlinks != nil {
+				*symlinks = append(*symlinks, filepath.Join("/", strings.TrimPrefix(path, root)))
+			}
 			link, err := os.Readlink(path)
 			if err != nil {
 				return "", nil, err
@@ -128,7 +140,7 @@ func resolveSymlinksImpl(root, base, rel string, remaining *uint) (string, os.Fi
 			if filepath.IsAbs(link) {
 				base = root
 			}
-			base, lastFI, err = resolveSymlinksImpl(root, base, link, remaining)
+			base, lastFI, err = resolveSymlinksImpl(root, base, link, remaining, symlinks)
 			if err != nil {
 				return "", nil, err
 			}

@@ -1,4 +1,4 @@
-load("@bazel_skylib//rules:common_settings.bzl", "bool_setting")
+load("@bazel_skylib//rules:common_settings.bzl", "bool_flag", "bool_setting")
 load("@rules_python//python:py_test.bzl", "py_test")
 load("//tools:defs.bzl", "bzl_library", "go_cov", "gotsan_flag_values", "gotsan_values", "select_goarch")
 
@@ -30,9 +30,15 @@ config_setting(
     ],
 )
 
+bool_flag(
+    name = "enable_lockdep",
+    build_setting_default = False,
+    visibility = ["//:sandbox"],
+)
+
 config_setting(
     name = "lockdep",
-    values = {"define": "lockdep=true"},
+    flag_values = {":enable_lockdep": "true"},
     visibility = [
         "//:sandbox",
     ],
@@ -114,8 +120,12 @@ go_cov(
 py_test(
     name = "lint_test",
     srcs = ["lint_test.py"],
-    args = ["$(rootpath :lint.sh)"],
+    args = [
+        "$(rootpath :lint.sh)",
+        "$(rootpath :clang_tidy/clang_tidy.py)",
+    ],
     data = [
+        "clang_tidy/clang_tidy.py",
         "lint.sh",
         "//:.clang-format",
     ],

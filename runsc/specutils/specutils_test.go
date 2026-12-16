@@ -338,6 +338,24 @@ func TestSpecInvalid(t *testing.T) {
 			error: "joining UTS namespace",
 		},
 		{
+			name: "pinned uts namespace ignored when policy is ignore",
+			spec: specs.Spec{
+				Root: &specs.Root{Path: "/"},
+				Process: &specs.Process{
+					Args: []string{"/bin/true"},
+				},
+				Linux: &specs.Linux{
+					Namespaces: []specs.LinuxNamespace{
+						{Type: specs.UTSNamespace, Path: "/var/run/utsns/pod-123"},
+					},
+				},
+			},
+			conf: config.Config{
+				UTSNamespacePolicy: config.UTSNamespacePolicyIgnore,
+			},
+			error: "",
+		},
+		{
 			name: "subcontainer with sandbox uts namespace",
 			spec: specs.Spec{
 				Root: &specs.Root{Path: "/"},
@@ -1723,6 +1741,48 @@ func TestSafeSetupAndMountDanglingSymlink(t *testing.T) {
 	}
 	if _, err := os.Lstat(missing); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("os.Lstat(%q) err = %v, want %v", missing, err, os.ErrNotExist)
+	}
+}
+
+func TestMountConfs(t *testing.T) {
+	mounts := []specs.Mount{
+		{Type: "proc", Destination: "/proc"},
+		{Type: "bind", Source: "/src/dir", Destination: "/dir"},
+		{Type: "bind", Destination: "/no-source"},
+		{Type: "tmpfs", Destination: "/tmp"},
+		{Type: "none", Source: "/src/rbind", Destination: "/rbind", Options: []string{"rbind"}},
+		{Type: "erofs", Source: "/src/erofs", Destination: "/erofs"},
+	}
+	mountConfs := []GoferMountConf{
+		{Lower: Lisafs, Upper: NoOverlay}, // rootfs
+		{Lower: Lisafs, Upper: NoOverlay, NonDir: true},
+		{Lower: Lisafs, Upper: MemoryOverlay},
+		{Lower: Erofs, Upper: NoOverlay},
+	}
+	confs, err := MountConfs(mounts, mountConfs)
+	if err != nil {
+		t.Fatalf("MountConfs() failed: %v", err)
+	}
+	want := []*GoferMountConf{nil, &mountConfs[1], nil, nil, &mountConfs[2], &mountConfs[3]}
+	if len(confs) != len(want) {
+		t.Fatalf("MountConfs() returned %d configs, want %d", len(confs), len(want))
+	}
+	for i := range want {
+		if confs[i] != want[i] {
+			t.Errorf("MountConfs()[%d] (mount %q) = %p, want %p", i, mounts[i].Destination, confs[i], want[i])
+		}
+	}
+
+	n := len(mountConfs)
+	for _, bad := range [][]GoferMountConf{
+		nil,
+		mountConfs[:1],
+		mountConfs[:n-1],
+		append(mountConfs[:n:n], GoferMountConf{Lower: Lisafs, Upper: NoOverlay}),
+	} {
+		if _, err := MountConfs(mounts, bad); err == nil {
+			t.Errorf("MountConfs() with %d configs succeeded, want an error", len(bad))
+		}
 	}
 }
 

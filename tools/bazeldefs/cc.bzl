@@ -26,6 +26,7 @@ cc_test = _cc_test
 cc_toolchain = "@bazel_tools//tools/cpp:toolchain_type"
 cc_objcopy = "@llvm//tools:llvm-objcopy"
 cc_objdump = "@llvm//tools:llvm-objdump"
+cc_readelf = "@llvm//tools:llvm-readelf"
 gtest = "@com_google_googletest//:gtest"
 gbenchmark = "@com_google_benchmark//:benchmark"
 gbenchmark_internal = "@com_google_benchmark//:benchmark"
@@ -71,7 +72,7 @@ def cc_binary(name, static = False, tcmalloc = False, **kwargs):
 
     _cc_binary(
         name = name,
-        **kwargs
+        **kwargs,
     )
 
 def _sidecar_options(settings, _attr):

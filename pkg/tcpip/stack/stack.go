@@ -1381,6 +1381,20 @@ func (s *Stack) SetNICMTU(id tcpip.NICID, mtu uint32) tcpip.Error {
 	return nil
 }
 
+// SetNICMulticast sets whether a NIC reports multicast support. It does not
+// change reception of multicast packets.
+func (s *Stack) SetNICMulticast(id tcpip.NICID, multicast bool) tcpip.Error {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	nic, ok := s.nics[id]
+	if !ok {
+		return &tcpip.ErrUnknownNICID{}
+	}
+	nic.multicast.Store(multicast)
+	return nil
+}
+
 // NICInfo captures the name and addresses assigned to a NIC.
 type NICInfo struct {
 	Name              string
@@ -1453,7 +1467,7 @@ func (s *Stack) nicInfo(nic *nic, id tcpip.NICID) *NICInfo {
 		Running:     nic.Enabled(),
 		Promiscuous: nic.Promiscuous(),
 		Loopback:    nic.IsLoopback(),
-		Multicast:   nic.multicast,
+		Multicast:   nic.multicast.Load(),
 	}
 
 	netStats := make(map[tcpip.NetworkProtocolNumber]NetworkEndpointStats)
@@ -2690,11 +2704,15 @@ func (s *Stack) SetNFTables(nft NFTablesInterface) {
 }
 
 // LockNFTablesUpdate locks the stack's nftables update mutex for netlink batch modification.
+//
+// +checklocksacquire:s.nftablesUpdateMu
 func (s *Stack) LockNFTablesUpdate() {
 	s.nftablesUpdateMu.Lock()
 }
 
 // UnlockNFTablesUpdate unlocks the stack's nftables update mutex.
+//
+// +checklocksrelease:s.nftablesUpdateMu
 func (s *Stack) UnlockNFTablesUpdate() {
 	s.nftablesUpdateMu.Unlock()
 }
@@ -2926,7 +2944,7 @@ func (s *Stack) SetNICStack(id tcpip.NICID, peer *Stack) (tcpip.NICID, tcpip.Err
 	opts := NICOptions{
 		Name:      nic.Name(),
 		Kind:      nic.kind,
-		Multicast: nic.multicast,
+		Multicast: nic.multicast.Load(),
 		MinMTU:    nic.minMTU,
 		MaxMTU:    nic.maxMTU,
 	}

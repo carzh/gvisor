@@ -25,6 +25,7 @@ import (
 	"math"
 	"math/rand"
 	"net"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path"
@@ -700,8 +701,15 @@ func TestGetNetworkConfig(t *testing.T) {
 			if err != nil {
 				t.Fatalf("error calling GetNetworkConfig: %v", err)
 			}
-			if len(networkArgs.LoopbackLinks) == 0 {
-				t.Error("network config loopback links is empty, want not empty")
+			if got, want := len(networkArgs.LoopbackLinks), 1; got != want {
+				t.Fatalf("network config loopback links: got %d, want %d", got, want)
+			}
+			want := []netip.Prefix{
+				netip.PrefixFrom(netip.AddrFrom4([4]byte{127, 0, 0, 1}), 8),
+				netip.PrefixFrom(netip.IPv6Loopback(), 128),
+			}
+			if got := networkArgs.LoopbackLinks[0].Addresses; !slices.Equal(got, want) {
+				t.Errorf("network config loopback addresses: got %v, want %v", got, want)
 			}
 		})
 	}
@@ -4823,6 +4831,60 @@ func TestRlimitsExec(t *testing.T) {
 	}
 }
 
+// TestSpecMemoryLimitWithoutCgroup checks that `/proc/meminfo` reports the
+// memory limit of the spec when the sandbox has no cgroup.
+func TestSpecMemoryLimitWithoutCgroup(t *testing.T) {
+	const memLimit = 512 << 20
+	hostMem, err := hostos.TotalSystemMemory()
+	if err != nil {
+		t.Fatalf("cannot get host memory: %v", err)
+	}
+	if hostMem <= memLimit {
+		t.Skipf("host memory (%d bytes) is not above the limit (%d bytes)", hostMem, memLimit)
+	}
+
+	spec, conf := sleepSpecConf(t)
+	spec.Linux = &specs.Linux{
+		Resources: &specs.LinuxResources{
+			Memory: &specs.LinuxMemory{Limit: int64Ptr(memLimit)},
+		},
+	}
+	_, bundleDir, cleanup, err := testutil.SetupContainer(spec, conf)
+	if err != nil {
+		t.Fatalf("error setting up container: %v", err)
+	}
+	defer cleanup()
+
+	args := Args{
+		ID:        testutil.RandomContainerID(),
+		Spec:      spec,
+		BundleDir: bundleDir,
+	}
+	cont, err := New(conf, args)
+	if err != nil {
+		t.Fatalf("error creating container: %v", err)
+	}
+	defer cont.Destroy()
+	if cont.Sandbox.CgroupJSON.Cgroup != nil {
+		t.Fatalf("sandbox has a cgroup")
+	}
+	if err := cont.Start(conf); err != nil {
+		t.Fatalf("error starting container: %v", err)
+	}
+
+	out, err := executeCombinedOutput(conf, cont, nil, "/bin/grep", "MemTotal:", "/proc/meminfo")
+	if err != nil {
+		t.Fatalf("cannot read /proc/meminfo: %v, output: %s", err, out)
+	}
+	var memTotalKB uint64
+	if _, err := fmt.Sscanf(string(out), "MemTotal: %d kB", &memTotalKB); err != nil {
+		t.Fatalf("cannot parse %q: %v", out, err)
+	}
+	if got, want := memTotalKB, uint64(memLimit/1024); got != want {
+		t.Errorf("MemTotal is %d kB, expected %d kB", got, want)
+	}
+}
+
 // TestUsage checks that usage generates the expected memory usage.
 func TestUsage(t *testing.T) {
 	spec, conf := sleepSpecConf(t)
@@ -7474,6 +7536,80 @@ func TestBindAtCleanup(t *testing.T) {
 		if _, err := os.Lstat(filepath.Join(hostDir, "sock")); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("attempt %d: os.Lstat(sock) = %v, want not exist", i, err)
 		}
+	}
+}
+
+func TestCreateGoferProcessEROFSFiles(t *testing.T) {
+	dir := t.TempDir()
+	image := func(name string) string {
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, []byte(name), 0644); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	c := &Container{Spec: &specs.Spec{
+		Root: &specs.Root{Path: dir},
+		Annotations: map[string]string{
+			sentryapi.RootfsPrefix + "source":  image("root"),
+			sentryapi.RootfsPrefix + "type":    erofs.Name,
+			sentryapi.RootfsPrefix + "overlay": config.MemoryOverlay.String(),
+		},
+		Mounts: []specs.Mount{
+			{Type: erofs.Name, Source: image("a"), Destination: "/a"},
+			{Type: "proc", Destination: "/proc"},
+			{Type: erofs.Name, Source: image("b"), Destination: "/b"},
+		},
+	}}
+	files, _, _, _, err := c.createGoferProcess(testutil.TestConfig(t), nil, &sentryapi.PodMountHints{}, false, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("createGoferProcess() failed: %v", err)
+	}
+	t.Cleanup(func() {
+		for _, f := range files {
+			_ = f.Close()
+		}
+	})
+	var got []string
+	for _, f := range files {
+		data, err := io.ReadAll(f)
+		if err != nil {
+			t.Fatalf("reading %q: %v", f.Name(), err)
+		}
+		got = append(got, string(data))
+	}
+	if want := []string{"root", "a", "b"}; !slices.Equal(got, want) {
+		t.Errorf("createGoferProcess() returned files %q, want %q", got, want)
+	}
+}
+
+func TestInitGoferConfsError(t *testing.T) {
+	var ovl config.Overlay2
+	if err := ovl.Set("all:self"); err != nil {
+		t.Fatalf("Overlay2.Set() failed: %v", err)
+	}
+	missing := filepath.Join(t.TempDir(), "missing")
+	c := &Container{Spec: &specs.Spec{
+		Root: &specs.Root{Path: t.TempDir()},
+		Mounts: []specs.Mount{
+			{Type: "bind", Source: t.TempDir(), Destination: "/a"},
+			{Type: "bind", Source: missing, Destination: "/b"},
+		},
+	}}
+	if err := c.initGoferConfs(ovl, &sentryapi.PodMountHints{}, nil); err == nil {
+		t.Fatalf("initGoferConfs() succeeded with a missing mount source")
+	}
+	if c.GoferMountConfs != nil {
+		t.Errorf("GoferMountConfs = %v after an error, want nil", c.GoferMountConfs)
+	}
+	if err := os.Mkdir(missing, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.initGoferConfs(ovl, &sentryapi.PodMountHints{}, nil); err != nil {
+		t.Fatalf("initGoferConfs() failed: %v", err)
+	}
+	if got, want := len(c.GoferMountConfs), 3; got != want {
+		t.Errorf("got %d gofer mount configs, want %d", got, want)
 	}
 }
 

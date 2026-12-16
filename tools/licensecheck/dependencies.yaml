@@ -1,7 +1,8 @@
 # Licenses of gVisor's external dependencies, as declared in MODULE.bazel and
 # go.mod.
-# Regenerate with: make run TARGETS=//tools/licensecheck/main:licensecheck ARGS=--mode=fetch
-# Check completeness with ARGS=--mode=verify.
+# Regenerate with: bazel run //tools/licensecheck/main:licensecheck -- --mode=fetch
+# In the Make builder, use: make license-check ARGS=--mode=fetch
+# Check completeness with: make license-check
 # Entries whose license cannot be fetched automatically are maintained by hand and preserved
 # by --mode=fetch, so you can hand-edit the file for these.
 # license_source selects an immutable upstream notice for a pinned binary artifact;
@@ -93,10 +94,10 @@
   sha256: 37cdfbc6faefea94f7b37760a305c98c08981116c2bc9e821e3b423221fad8c8
   license: Apache-2.0
 - dependency: buildifier_prebuilt
-  version: https://github.com/keith/buildifier-prebuilt/releases/download/8.5.1.4/buildifier-prebuilt.8.5.1.4.tar.gz
-  retrieved: "2026-11-20"
-  commit: 2d23069a6f2111875011df0e776942b2ca3c1a8d
-  sha256: bc0a95ad65808ce60dda3bf9e30865568021842fbef95191599fb0325347f90b
+  version: https://github.com/keith/buildifier-prebuilt/releases/download/10.3.0.2/buildifier-prebuilt.10.3.0.2.tar.gz
+  retrieved: "2026-12-15"
+  commit: 7b3283de0afe9947b4e089a34ccb62abca5c6646
+  sha256: 3e213ee20ae264bc602a8d80f4256def35cf588dd7c36fa972cc10439d3d3a97
   license: MIT
 - dependency: buildkite_pipeline_schema
   version: https://raw.githubusercontent.com/buildkite/pipeline-schema/3413455899dadd5f721f481ca247bc55e78bf5b9/schema.json
@@ -182,6 +183,12 @@
   commit: f4b10eef3a7b114033d52c8d83ad43b105a150b3
   sha256: 2c8a2520ef58c3d2a6e9e0392ec2cea37adb17db4e00c903d48415fd809397f8
   license: Apache-2.0
+- dependency: cpplint
+  version: https://github.com/cpplint/cpplint/archive/refs/tags/2.0.2.tar.gz
+  retrieved: "2026-10-29"
+  commit: 350702a4d39395571bd118c9a3cff0a573488d61
+  sha256: fc6d0cd40f934b58e8e0bb5eb5f1f2b651880b5fbc0e93a54e6fb6503f733b3d
+  license: BSD-3-Clause
 - dependency: envoy_api
   version: https://github.com/envoyproxy/data-plane-api/archive/84e84367f2560cdb47b9bb78fd3e615feb80c3e4.tar.gz
   retrieved: "2026-10-06"
@@ -1346,10 +1353,10 @@
   sha256: 327b3fcacde97b9665424db2b6c37e6f8da59ecc783dc5b8683c69396f820a12
   license: Apache-2.0
 - dependency: rules_go
-  version: https://github.com/bazel-contrib/rules_go/releases/download/v0.65.0/rules_go-v0.65.0.zip
-  retrieved: "2026-10-27"
-  commit: fb591bc876354b939ef767887e772c15f679a283
-  sha256: d4a6e93dc63944172bc3b915a11bfa8d7391c9f1fdc11d7e43724f497617f0e5
+  version: https://github.com/bazel-contrib/rules_go/releases/download/v0.66.0/rules_go-v0.66.0.zip
+  retrieved: "2026-12-13"
+  commit: 10a759531aa6474114ffcc5a1d28fed26d8e2d8d
+  sha256: f27f6f8c2efc359ca23ee8c149180c75d6fefe6435236046c769fc387e8c8297
   license: Apache-2.0
 - dependency: rules_img
   version: https://github.com/bazel-contrib/rules_img/releases/download/v0.3.23/rules_img-v0.3.23.tar.gz
@@ -1415,6 +1422,12 @@
   retrieved: "2026-11-07"
   commit: 00abfca5723f527a2651c36d059188f702bbd392
   sha256: 8a3b78120510962fc74b577aaaf52412537cfbc25c88a596a375bd409e66b98a
+  license: Apache-2.0
+- dependency: with_cfg.bzl
+  version: https://github.com/fmeum/with_cfg.bzl/releases/download/v1.1.0/with_cfg.bzl-v1.1.0.tar.gz
+  retrieved: "2026-12-07"
+  commit: 88acbb89a425d9dd503e8903f784a1c431427180
+  sha256: eb8e85492a7be76eb2dbd9dd136e8d5f182dffe3df19ace1ba641ad6330e3395
   license: Apache-2.0
 - dependency: xds
   version: https://github.com/cncf/xds/archive/ee656c7534f5d7dc23d44dd611689568f72017a6.tar.gz
