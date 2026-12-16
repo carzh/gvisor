@@ -623,6 +623,13 @@ func New(ctx context.Context, opts ...Option) (*Sandbox, error) {
 	options.stateDir = stateDir
 	bundleDir, err = newBundle(options.toBundleConfig(annotations))
 	if err != nil {
+		// An existing bundle entry, such as a stale config.json, means
+		// the runtime directory is shared.
+		// Another sandbox may already use a state directory made by this
+		// call, so leave it in place.
+		if errors.Is(err, os.ErrExist) {
+			madeStateDir = false
+		}
 		return nil, fmt.Errorf("failed to create OCI bundle: %v", err)
 	}
 

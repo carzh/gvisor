@@ -17,6 +17,7 @@ package sandbox_test
 import (
 	"context"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -441,10 +442,24 @@ func TestSandboxConfigFileMode(t *testing.T) {
 	}
 }
 
+// markerStorage returns filesystem snapshot metadata. Before it does, it
+// writes the file at marker.
+type markerStorage struct {
+	sandbox.SnapshotStorage
+	marker string
+}
+
+func (s markerStorage) GetReader(context.Context, sandbox.SnapshotID, sandbox.Asset) (io.ReadCloser, error) {
+	if err := os.WriteFile(s.marker, nil, 0600); err != nil {
+		return nil, err
+	}
+	return io.NopCloser(strings.NewReader(`{"type": "FilesystemSnapshot"}`)), nil
+}
+
 // TestSandboxExistingConfigFile checks that New does not reuse a config.json
 // left in the bundle directory, because a reader of the old file could then
 // read the new one. It also checks that the failed New changes nothing in the
-// bundle directory and keeps the state directory that existed before it,
+// bundle directory and keeps the state directory, even one that it made,
 // because other sandboxes can use it.
 func TestSandboxExistingConfigFile(t *testing.T) {
 	ctx := context.Background()
@@ -458,18 +473,15 @@ func TestSandboxExistingConfigFile(t *testing.T) {
 	if err := os.WriteFile(configPath, []byte(old), 0644); err != nil {
 		t.Fatalf("failed to write config.json: %v", err)
 	}
+	// New makes the state directory, and then another sandbox writes its
+	// state there while New reads the snapshot.
 	marker := filepath.Join(runtimeDir, "state", "other-sandbox")
-	if err := os.MkdirAll(filepath.Dir(marker), 0700); err != nil {
-		t.Fatalf("failed to create state directory: %v", err)
-	}
-	if err := os.WriteFile(marker, nil, 0600); err != nil {
-		t.Fatalf("failed to write state marker: %v", err)
-	}
 
 	sb, err := sandbox.New(ctx,
 		sandbox.WithRuntimeDir(runtimeDir),
 		sandbox.WithID(id),
 		sandbox.WithEnv("SECRET=value"),
+		sandbox.WithSnapshot(&sandbox.Snapshot{ID: "snapshot", Storage: markerStorage{marker: marker}}),
 	)
 	if err == nil {
 		sb.Close(ctx)
