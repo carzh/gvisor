@@ -155,11 +155,11 @@ func (fd *tunFD) Write(ctx context.Context, src usermem.IOSequence, opts vfs.Wri
 	if src.NumBytes() == 0 {
 		return 0, unix.EINVAL
 	}
-	mtu, err := fd.device.MTU()
+	maxSize, err := fd.device.MaxWriteSize()
 	if err != nil {
 		return 0, err
 	}
-	if int64(mtu) < src.NumBytes() {
+	if maxSize < src.NumBytes() {
 		return 0, unix.EMSGSIZE
 	}
 	view := buffer.NewView(int(src.NumBytes()))

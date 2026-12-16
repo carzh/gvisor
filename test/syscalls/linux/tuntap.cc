@@ -718,6 +718,42 @@ TEST_F(TuntapTest, LargeWritesFailWithEMSGSIZE) {
   EXPECT_THAT(writev(fd.get(), iov, 2), SyscallFailsWithErrno(EMSGSIZE));
 }
 
+TEST_F(TuntapTest, WriteMTUSizedFrameWithHeaders) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
+
+  // The packet information and Ethernet headers do not count against the MTU.
+  struct {
+    bool tap;
+    bool no_pi;
+  } const cases[] = {{true, false}, {true, true}, {false, false}};
+  for (const auto& c : cases) {
+    SCOPED_TRACE(::testing::Message()
+                 << "tap=" << c.tap << " no_pi=" << c.no_pi);
+    const auto& [fd, link] = ASSERT_NO_ERRNO_AND_VALUE(OpenAndAttachTunTap(
+        c.tap ? kTapName : kTunName, kTapIPAddr, c.tap, c.no_pi));
+
+    std::vector<char> frame;
+    if (!c.no_pi) {
+      pihdr pi = {};
+      pi.pi_protocol = htons(ETH_P_IP);
+      frame.insert(frame.end(), reinterpret_cast<char*>(&pi),
+                   reinterpret_cast<char*>(&pi) + sizeof(pi));
+    }
+    if (c.tap) {
+      ethhdr eth = {};
+      memcpy(eth.h_dest, kMacA, ETH_ALEN);
+      memcpy(eth.h_source, kMacB, ETH_ALEN);
+      eth.h_proto = htons(ETH_P_IP);
+      frame.insert(frame.end(), reinterpret_cast<char*>(&eth),
+                   reinterpret_cast<char*>(&eth) + sizeof(eth));
+    }
+    frame.resize(frame.size() + link.mtu);
+
+    EXPECT_THAT(write(fd.get(), frame.data(), frame.size()),
+                SyscallSucceedsWithValue(frame.size()));
+  }
+}
+
 TEST_F(TuntapTest, SendUdpTriggersArpResolution) {
   SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
 
