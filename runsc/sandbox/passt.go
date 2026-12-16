@@ -129,14 +129,40 @@ func PasstGuestIPv4() [4]byte {
 }
 
 // CheckedPasstBinary is a passt binary path whose version was verified by
-// CheckPasstVersion.
+// CheckPasstVersion, and the identity of the file it named at that time.
 type CheckedPasstBinary struct {
 	path string
+	file passtFileID
+}
+
+// passtFileID identifies the file that a passt path named.
+type passtFileID struct {
+	dev, ino     uint64
+	size         int64
+	mtime, ctime unix.Timespec
+}
+
+func statPasstFile(path string) (passtFileID, error) {
+	var st unix.Stat_t
+	if err := unix.Stat(path, &st); err != nil {
+		return passtFileID{}, err
+	}
+	return passtFileID{dev: st.Dev, ino: st.Ino, size: st.Size, mtime: st.Mtim, ctime: st.Ctim}, nil
 }
 
 // Path returns the verified passt binary path, or "" for the zero value.
 func (b CheckedPasstBinary) Path() string {
 	return b.path
+}
+
+// verified reports whether path still names the file whose version was
+// checked. A package upgrade or rollback can replace the file at the same path.
+func (b CheckedPasstBinary) verified(path string) bool {
+	if b.path == "" || b.path != path {
+		return false
+	}
+	file, err := statPasstFile(path)
+	return err == nil && file == b.file
 }
 
 // ResolvePasstBinary returns the passt binary for a new sandbox, or "" if the
@@ -216,6 +242,10 @@ func CheckPasstVersion(passtBinary string) (CheckedPasstBinary, error) {
 	if err := SetCloExeOnAllFDs(); err != nil {
 		return CheckedPasstBinary{}, fmt.Errorf("setting CLOEXEC on all FDs: %w", err)
 	}
+	file, err := statPasstFile(passtBinary)
+	if err != nil {
+		return CheckedPasstBinary{}, fmt.Errorf("%s: stat %q: %w", passtRequirement, passtBinary, err)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), passtVersionTimeout)
 	defer cancel()
 
@@ -248,7 +278,12 @@ func CheckPasstVersion(passtBinary string) (CheckedPasstBinary, error) {
 	if date < config.MinPasstRelease {
 		return CheckedPasstBinary{}, fmt.Errorf("%s: %q --version reports %q: upgrade passt, or use --network=none or --network=host", passtRequirement, passtBinary, version)
 	}
-	return CheckedPasstBinary{path: passtBinary}, nil
+	// If the file changed during the probe, the probe may have run another
+	// file. Return the zero value so that createSandboxProcess checks again.
+	if after, err := statPasstFile(passtBinary); err != nil || after != file {
+		return CheckedPasstBinary{}, nil
+	}
+	return CheckedPasstBinary{path: passtBinary, file: file}, nil
 }
 
 func combinePasstOutput(stdout, stderr []byte) []byte {

@@ -502,6 +502,9 @@ func TestCheckPasstVersion(t *testing.T) {
 		if got.Path() != exe {
 			t.Errorf("CheckPasstVersion().Path() = %q, want %q", got.Path(), exe)
 		}
+		if !got.verified(exe) {
+			t.Errorf("CheckPasstVersion().verified(%q) = false, want true", exe)
+		}
 	})
 
 	t.Run("release before the minimum", func(t *testing.T) {
@@ -629,6 +632,57 @@ func TestReadNonblocking(t *testing.T) {
 	}
 }
 
+func TestCheckedPasstBinaryVerified(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		replace func(t *testing.T, target string)
+		want    bool
+	}{
+		{name: "unchanged", replace: func(*testing.T, string) {}, want: true},
+		{name: "overwritten in place", replace: func(t *testing.T, target string) {
+			if err := os.WriteFile(target, []byte("new passt"), 0755); err != nil {
+				t.Fatalf("os.WriteFile(%q) failed: %v", target, err)
+			}
+		}},
+		{name: "symlink target renamed over", replace: func(t *testing.T, target string) {
+			newFile := target + ".new"
+			if err := os.WriteFile(newFile, []byte("passt"), 0755); err != nil {
+				t.Fatalf("os.WriteFile(%q) failed: %v", newFile, err)
+			}
+			if err := os.Rename(newFile, target); err != nil {
+				t.Fatalf("os.Rename(%q, %q) failed: %v", newFile, target, err)
+			}
+		}},
+		{name: "removed", replace: func(t *testing.T, target string) {
+			if err := os.Remove(target); err != nil {
+				t.Fatalf("os.Remove(%q) failed: %v", target, err)
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			target := filepath.Join(dir, "passt-real")
+			if err := os.WriteFile(target, []byte("passt"), 0755); err != nil {
+				t.Fatalf("os.WriteFile(%q) failed: %v", target, err)
+			}
+			// The checked path is a symlink, as with distribution alternatives.
+			path := filepath.Join(dir, "passt")
+			if err := os.Symlink(target, path); err != nil {
+				t.Fatalf("os.Symlink() failed: %v", err)
+			}
+			file, err := statPasstFile(path)
+			if err != nil {
+				t.Fatalf("statPasstFile(%q) failed: %v", path, err)
+			}
+			checked := CheckedPasstBinary{path: path, file: file}
+			tc.replace(t, target)
+			if got := checked.verified(path); got != tc.want {
+				t.Errorf("verified(%q) = %v, want %v", path, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestCreateSandboxProcessChecksPasstVersion(t *testing.T) {
 	const (
 		oldVersion = childVersionEnv + "=2024_06_24.1ee2eca"
@@ -639,6 +693,7 @@ func TestCreateSandboxProcessChecksPasstVersion(t *testing.T) {
 		version      string
 		network      config.NetworkType
 		checkedSame  bool
+		replaced     bool
 		checkedOther string
 		wantOld      bool
 		wantSetPath  bool
@@ -648,6 +703,7 @@ func TestCreateSandboxProcessChecksPasstVersion(t *testing.T) {
 		{name: "old passt without passt mode", version: oldVersion, network: config.NetworkNone},
 		{name: "already checked passt skips version check", version: oldVersion, network: config.NetworkSandbox, checkedSame: true, wantSetPath: true},
 		{name: "different checked passt still checks version", version: oldVersion, network: config.NetworkSandbox, checkedOther: "/other/passt", wantOld: true},
+		{name: "replaced checked passt still checks version", version: oldVersion, network: config.NetworkSandbox, checkedSame: true, replaced: true, wantOld: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			conf := passtTestConf()
@@ -655,10 +711,24 @@ func TestCreateSandboxProcessChecksPasstVersion(t *testing.T) {
 			conf.RootDir = t.TempDir()
 			conf.PasstBinary = useFakePasst(t, rolePasstVersion, tc.version)
 			var checked CheckedPasstBinary
-			if tc.checkedSame {
-				checked = CheckedPasstBinary{path: conf.PasstBinary}
-			} else if tc.checkedOther != "" {
-				checked = CheckedPasstBinary{path: tc.checkedOther}
+			if tc.checkedSame || tc.checkedOther != "" {
+				// The checked path and the file it named: the fake passt,
+				// unless the row checked another path or replaced the file.
+				checkedPath, checkedFile := conf.PasstBinary, conf.PasstBinary
+				if tc.checkedOther != "" {
+					checkedPath = tc.checkedOther
+				}
+				if tc.replaced {
+					checkedFile = filepath.Join(t.TempDir(), "old-passt")
+					if err := os.WriteFile(checkedFile, nil, 0755); err != nil {
+						t.Fatalf("os.WriteFile(%q) failed: %v", checkedFile, err)
+					}
+				}
+				file, err := statPasstFile(checkedFile)
+				if err != nil {
+					t.Fatalf("statPasstFile(%q) failed: %v", checkedFile, err)
+				}
+				checked = CheckedPasstBinary{path: checkedPath, file: file}
 			}
 			s := &Sandbox{ID: "test-create-passt"}
 			// The test sidecar directory has no sentry binary, so
