@@ -23,8 +23,10 @@
 // an IPv4 address and port; default 8.8.8.8:53). Setting PASST_E2E_REQUIRED=1
 // turns these skips into test failures.
 //
-// The host loopback check sends a TCP SYN to the passt gateway address
-// (10.0.2.2), which passt --no-map-gw forwards to the host network unchanged.
+// The host listeners send a per-listener token on each connection. A probe
+// reaches a host listener only if it reads that token, so another peer that
+// accepts on the same address (for example, a routable 10.0.2.2 with passt
+// --no-map-gw) does not count.
 package passt_test
 
 import (
@@ -38,6 +40,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -131,13 +134,32 @@ func runWorkloadCheck(name, addr string) string {
 	case "resolv":
 		return checkResolvConf()
 	default:
-		conn, err := net.DialTimeout("tcp", addr, blockedDialTimeout)
-		if err != nil {
-			return fmt.Sprintf("fail: %v", err)
-		}
-		_ = conn.Close()
-		return "ok"
+		return probeListener(addr)
 	}
+}
+
+// probeListener returns "ok" if it reads token from a TCP connection to addr,
+// where val is "addr,token".
+func probeListener(val string) string {
+	addr, token, _ := strings.Cut(val, ",")
+	if token == "" {
+		// Not "fail", which would pass a wantFail check.
+		return "invalid: probe argument has no token"
+	}
+	conn, err := net.DialTimeout("tcp", addr, blockedDialTimeout)
+	if err != nil {
+		return fmt.Sprintf("fail: %v", err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(blockedDialTimeout))
+	got := make([]byte, len(token))
+	if _, err := io.ReadFull(conn, got); err != nil {
+		return fmt.Sprintf("fail: connected, but read no token: %v", err)
+	}
+	if string(got) != token {
+		return fmt.Sprintf("fail: connected, but read %q, not the token", got)
+	}
+	return "ok"
 }
 
 // tcpDNS sends a DNS query for google.com over TCP and reads the reply header,
@@ -191,7 +213,8 @@ func udpDNS(addr string) string {
 			lastErr = fmt.Sprintf("fail: read: %v", err)
 			continue
 		}
-		if n < 12 || buf[0] != 0x56 || buf[1] != 0x78 {
+		// Require the transaction ID, the response (QR) bit, and RCODE 0.
+		if n < 12 || buf[0] != 0x56 || buf[1] != 0x78 || buf[2]&0x80 == 0 || buf[3]&0x0f != 0 {
 			lastErr = fmt.Sprintf("fail: bad reply (len=%d)", n)
 			continue
 		}
@@ -200,39 +223,65 @@ func udpDNS(addr string) string {
 	return lastErr
 }
 
-// checkResolvConf checks that /etc/resolv.conf has a non-loopback IPv4
-// nameserver and that DNS resolution works in "runsc --rootless do". It
-// retries on single-packet UDP loss, like udpDNS.
+// checkResolvConf checks that "runsc --rootless do" mounted a read-only file
+// at the resolved path of /etc/resolv.conf, that the file lists only
+// non-loopback IPv4 nameservers, and that one of them answers a DNS query.
 func checkResolvConf() string {
-	data, err := os.ReadFile("/etc/resolv.conf")
+	path, err := filepath.EvalSymlinks("/etc/resolv.conf")
 	if err != nil {
-		return fmt.Sprintf("fail: read /etc/resolv.conf: %v", err)
+		return fmt.Sprintf("fail: resolve /etc/resolv.conf: %v", err)
 	}
-	hasValidNS := false
+	if res := checkReadOnlyMount(path); res != "ok" {
+		return res
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return fmt.Sprintf("fail: read %s: %v", path, err)
+	}
+	var nameservers []string
 	for _, line := range strings.Split(string(data), "\n") {
-		fields := strings.Fields(strings.TrimSpace(line))
+		fields := strings.Fields(line)
 		if len(fields) >= 2 && fields[0] == "nameserver" {
 			ip := net.ParseIP(fields[1])
 			if ip == nil || ip.To4() == nil || ip.IsLoopback() {
-				return fmt.Sprintf("fail: unreachable nameserver %q in /etc/resolv.conf", fields[1])
+				return fmt.Sprintf("fail: unreachable nameserver %q in %s", fields[1], path)
 			}
-			hasValidNS = true
+			nameservers = append(nameservers, fields[1])
 		}
 	}
-	if !hasValidNS {
-		return fmt.Sprintf("fail: no nameserver in /etc/resolv.conf: %q", string(data))
+	if len(nameservers) == 0 {
+		return fmt.Sprintf("fail: no nameserver in %s: %q", path, data)
 	}
-	resolver := &net.Resolver{PreferGo: true}
-	for range udpDNSAttempts {
-		ctx, cancel := context.WithTimeout(context.Background(), udpDNSAttemptTimeout)
-		var ips []net.IP
-		ips, err = resolver.LookupIP(ctx, "ip4", "google.com")
-		cancel()
-		if err == nil && len(ips) > 0 {
+	var results []string
+	for _, ns := range nameservers {
+		res := udpDNS(net.JoinHostPort(ns, "53"))
+		if res == "ok" {
 			return "ok"
 		}
+		results = append(results, ns+": "+res)
 	}
-	return fmt.Sprintf("fail: LookupIP(google.com): %v", err)
+	return fmt.Sprintf("fail: no nameserver in %s answered: %s", path, strings.Join(results, "; "))
+}
+
+// checkReadOnlyMount returns "ok" if the topmost mount at path in
+// /proc/self/mountinfo is read-only.
+func checkReadOnlyMount(path string) string {
+	data, err := os.ReadFile("/proc/self/mountinfo")
+	if err != nil {
+		return fmt.Sprintf("fail: read /proc/self/mountinfo: %v", err)
+	}
+	// Field 5 is the mount point and field 6 the per-mount options. A later
+	// entry at the same mount point hides earlier ones.
+	var opts string
+	for _, line := range strings.Split(string(data), "\n") {
+		if fields := strings.Fields(line); len(fields) >= 6 && fields[4] == path {
+			opts = fields[5]
+		}
+	}
+	if !slices.Contains(strings.Split(opts, ","), "ro") {
+		return fmt.Sprintf("fail: no read-only mount at %s in /proc/self/mountinfo", path)
+	}
+	return "ok"
 }
 
 // env holds what the tests need.
@@ -258,7 +307,7 @@ func listen(t *testing.T, addr string) *countingListener {
 	if err != nil {
 		t.Fatalf("net.Listen(%q) failed: %v", addr, err)
 	}
-	l := &countingListener{Listener: ln}
+	l := &countingListener{Listener: ln, token: testutil.RandomID("passt-e2e")}
 	go l.serve()
 	t.Cleanup(func() { _ = ln.Close() })
 	return l
@@ -268,9 +317,16 @@ func (l *countingListener) port() int {
 	return l.Addr().(*net.TCPAddr).Port
 }
 
-// countingListener counts accepted connections.
+// probeArg returns the workload argument value for a probe that dials addr
+// and expects l's token.
+func (l *countingListener) probeArg(addr string) string {
+	return addr + "," + l.token
+}
+
+// countingListener counts accepted connections and sends token on each.
 type countingListener struct {
 	net.Listener
+	token    string
 	accepted atomic.Int32
 }
 
@@ -281,6 +337,7 @@ func (l *countingListener) serve() {
 			return
 		}
 		l.accepted.Add(1)
+		_, _ = c.Write([]byte(l.token))
 		_ = c.Close()
 	}
 }
@@ -640,13 +697,13 @@ func TestImplicitRootlessCreateStart(t *testing.T) {
 		"tcpdns=" + e.target,
 		"udpdns=" + e.target,
 		// passt runs with --no-map-gw, so the gateway is not host loopback.
-		fmt.Sprintf("hostloopback=10.0.2.2:%d", e.listener.port()),
+		"hostloopback=" + e.listener.probeArg(fmt.Sprintf("10.0.2.2:%d", e.listener.port())),
 	}
 	wantFail := []string{"hostloopback"}
 	if e.hostIP != nil {
 		// The netgofer egress filter blocks the host's own addresses.
 		e.hostIPListener = listen(t, net.JoinHostPort(e.hostIP.String(), "0"))
-		targetArgs = append(targetArgs, "hostip="+e.hostIPListener.Addr().String())
+		targetArgs = append(targetArgs, "hostip="+e.hostIPListener.probeArg(e.hostIPListener.Addr().String()))
 		wantFail = append(wantFail, "hostip")
 	}
 
@@ -750,13 +807,15 @@ func TestImplicitRootlessCreateStart(t *testing.T) {
 }
 
 // TestRootlessRun checks "runsc --rootless run" (userns re-exec with no
-// spec.Linux) enters a sandbox network namespace, reaches the network through
-// passt, and cleans up on exit.
+// spec.Linux) reaches the network through passt, cannot reach a host loopback
+// listener by dialing 127.0.0.1, and cleans up on exit. In passt mode,
+// 127.0.0.1 is Netstack's own loopback, so this checks isolation from the host
+// loopback listener, not which host network namespace the Sentry runs in.
 func TestRootlessRun(t *testing.T) {
 	e := setup(t)
 	spec := workloadSpec(t, false, /* userns */
 		"tcpdns="+e.target,
-		fmt.Sprintf("sandboxnetns=127.0.0.1:%d", e.listener.port()),
+		"hostloopback="+e.listener.probeArg(fmt.Sprintf("127.0.0.1:%d", e.listener.port())),
 	)
 	bundleDir, rootDir := setupBundle(t, spec)
 	id := testutil.RandomContainerID()
@@ -769,15 +828,16 @@ func TestRootlessRun(t *testing.T) {
 	if err != nil {
 		t.Fatalf("runsc --rootless run failed: %v; output:\n%s", err, out)
 	}
-	e.checkOutput(t, string(out), []string{"tcpdns"}, []string{"sandboxnetns"})
+	e.checkOutput(t, string(out), []string{"tcpdns"}, []string{"hostloopback"})
 	checkProcessesExit(t, id, before)
 }
 
-// TestRootlessDo checks "runsc --rootless do" enters a sandbox network
-// namespace (cannot reach host 127.0.0.1), uses passt, resolves DNS using the
-// generated /etc/resolv.conf, and cleans up passt, netgofer, and its temporary
-// files on exit. If passt is installed at the default path, the test runs
-// plain "runsc --rootless do" with no network flags.
+// TestRootlessDo checks "runsc --rootless do" cannot reach a host loopback
+// listener by dialing 127.0.0.1 (see TestRootlessRun), mounts a read-only
+// /etc/resolv.conf whose nameservers answer DNS through passt, and cleans up
+// passt, netgofer, and its temporary files on exit. If passt is installed at
+// the default path, the test runs plain "runsc --rootless do" with no network
+// flags.
 func TestRootlessDo(t *testing.T) {
 	e := setup(t)
 	before := scanProcesses("")
@@ -791,7 +851,7 @@ func TestRootlessDo(t *testing.T) {
 	args = append(args, "do",
 		workloadPath(t),
 		"resolv=1",
-		fmt.Sprintf("sandboxnetns=127.0.0.1:%d", e.listener.port()),
+		"hostloopback="+e.listener.probeArg(fmt.Sprintf("127.0.0.1:%d", e.listener.port())),
 	)
 	cmd := e.runscCmd(ctx, args...)
 	// "runsc do" gives the sandbox the environment of runsc. A private
@@ -804,12 +864,7 @@ func TestRootlessDo(t *testing.T) {
 	if err := cmd.Run(); err != nil {
 		t.Fatalf("runsc --rootless do failed: %v; stdout:\n%s\nstderr:\n%s", err, stdout.String(), stderr.String())
 	}
-	e.checkOutput(t, stdout.String(), []string{"resolv"}, []string{"sandboxnetns"})
-	// The resolv check passes with the host file too if it names a public
-	// nameserver, so also check that do mounted the generated file.
-	if !strings.Contains(stderr.String(), "Using passt") || strings.Contains(stderr.String(), "Keeping /etc/resolv.conf") {
-		t.Errorf("runsc --rootless do stderr:\n%s\nwant \"Using passt\" and no \"Keeping /etc/resolv.conf\"", stderr.String())
-	}
+	e.checkOutput(t, stdout.String(), []string{"resolv"}, []string{"hostloopback"})
 	checkProcessesExit(t, "", before)
 	if left, err := os.ReadDir(tmpDir); err != nil || len(left) != 0 {
 		t.Errorf("runsc --rootless do left %v in TMPDIR (err: %v), want none", left, err)
