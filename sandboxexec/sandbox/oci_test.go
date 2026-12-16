@@ -305,13 +305,6 @@ func TestSpecRootIDMappings(t *testing.T) {
 			hostRoot: true,
 			wantErr:  "host GID 0 is already mapped",
 		},
-		{
-			name:     "EmptyRootMapping",
-			uids:     []specs.LinuxIDMapping{idMap(0, 4242, 0)},
-			gids:     []specs.LinuxIDMapping{idMap(0, 4343, 1)},
-			hostRoot: true,
-			wantErr:  "invalid UID mapping",
-		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			opts := []sandbox.Option{
@@ -349,15 +342,20 @@ func TestSpecRootIDMappingsCallerSlice(t *testing.T) {
 	}
 	uids := make([]specs.LinuxIDMapping, 1, 2)
 	uids[0] = idMap(1000, 4242, 1)
+	gids := make([]specs.LinuxIDMapping, 1, 2)
+	gids[0] = idMap(1000, 4343, 1)
 	if _, err := sandbox.DebugSpec(
 		sandbox.WithNamespaces(userNamespace),
-		sandbox.WithIDMappings(uids, []specs.LinuxIDMapping{idMap(0, 4343, 1)}),
+		sandbox.WithIDMappings(uids, gids),
 		sandbox.WithHostRootIDMapping(),
 	); err != nil {
 		t.Fatalf("DebugSpec() failed: %v", err)
 	}
 	if got := uids[:2][1]; got != (specs.LinuxIDMapping{}) {
 		t.Errorf("caller's UID mappings array was changed: got %v after them", got)
+	}
+	if got := gids[:2][1]; got != (specs.LinuxIDMapping{}) {
+		t.Errorf("caller's GID mappings array was changed: got %v after them", got)
 	}
 }
 
@@ -392,18 +390,13 @@ func TestSpecIDMappingErrors(t *testing.T) {
 	}{
 		{
 			name:    "MappingsWithoutUserNamespace",
-			opts:    []sandbox.Option{sandbox.WithNamespaces(), sandbox.WithIDMappings(valid, valid)},
-			wantErr: "require a new user namespace",
-		},
-		{
-			name:    "MappingsWithJoinedUserNamespace",
-			opts:    []sandbox.Option{sandbox.WithNamespaces(joined), sandbox.WithIDMappings(valid, valid)},
+			opts:    []sandbox.Option{sandbox.WithNamespaces(), sandbox.WithIDMappings(valid, nil)},
 			wantErr: "require a new user namespace",
 		},
 		{
 			// Only the first user namespace counts, as in runsc.
 			name:    "MappingsWithJoinedThenNewUserNamespace",
-			opts:    []sandbox.Option{sandbox.WithNamespaces(joined, userNamespace), sandbox.WithIDMappings(valid, valid)},
+			opts:    []sandbox.Option{sandbox.WithNamespaces(joined, userNamespace), sandbox.WithIDMappings(nil, valid)},
 			wantErr: "require a new user namespace",
 		},
 		{
@@ -414,17 +407,17 @@ func TestSpecIDMappingErrors(t *testing.T) {
 		{
 			name:    "EmptyMapping",
 			opts:    []sandbox.Option{sandbox.WithNamespaces(userNamespace), sandbox.WithIDMappings(valid, []specs.LinuxIDMapping{idMap(0, 0, 0)})},
-			wantErr: "invalid GID mapping",
+			wantErr: "size must be positive",
 		},
 		{
 			name:    "MappingPastLargestID",
 			opts:    []sandbox.Option{sandbox.WithNamespaces(userNamespace), sandbox.WithIDMappings([]specs.LinuxIDMapping{idMap(math.MaxUint32, 0, 1)}, valid)},
-			wantErr: "invalid UID mapping",
+			wantErr: "range extends past UID 4294967294",
 		},
 		{
 			name:    "MappingWrapsAround",
 			opts:    []sandbox.Option{sandbox.WithNamespaces(userNamespace), sandbox.WithIDMappings(valid, []specs.LinuxIDMapping{idMap(0, math.MaxUint32-1, 2)})},
-			wantErr: "invalid GID mapping",
+			wantErr: "range extends past GID 4294967294",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

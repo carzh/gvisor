@@ -389,6 +389,9 @@ func TestNoSnapshotStorageError(t *testing.T) {
 	if !strings.Contains(err.Error(), expectedErrSubstr) {
 		t.Errorf("unexpected error: %v, want it to contain %q", err, expectedErrSubstr)
 	}
+	if _, err := os.Stat(filepath.Join(runtimeDir, "state")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("state directory after failed New: stat error = %v, want %v", err, os.ErrNotExist)
+	}
 }
 
 func TestSandboxWorkingDir(t *testing.T) {
@@ -440,8 +443,9 @@ func TestSandboxConfigFileMode(t *testing.T) {
 
 // TestSandboxExistingConfigFile checks that New does not reuse a config.json
 // left in the bundle directory, because a reader of the old file could then
-// read the new one. It also checks that the failed New keeps the state
-// directory that existed before it, because other sandboxes can use it.
+// read the new one. It also checks that the failed New changes nothing in the
+// bundle directory and keeps the state directory that existed before it,
+// because other sandboxes can use it.
 func TestSandboxExistingConfigFile(t *testing.T) {
 	ctx := context.Background()
 	runtimeDir := t.TempDir()
@@ -471,12 +475,18 @@ func TestSandboxExistingConfigFile(t *testing.T) {
 		sb.Close(ctx)
 		t.Fatalf("sandbox.New succeeded with an existing config.json; want error")
 	}
+	if !strings.Contains(err.Error(), "config.json") {
+		t.Fatalf("sandbox.New failed with %v, want a config.json error", err)
+	}
 	got, err := os.ReadFile(configPath)
 	if err != nil {
 		t.Fatalf("failed to read config.json: %v", err)
 	}
 	if string(got) != old {
 		t.Errorf("config.json = %q after rejected New, want %q", got, old)
+	}
+	if _, err := os.Stat(filepath.Join(runtimeDir, id, "rootfs")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("rootfs directory after rejected New: stat error = %v, want %v", err, os.ErrNotExist)
 	}
 	if _, err := os.Stat(marker); err != nil {
 		t.Errorf("state marker missing after rejected New: %v", err)

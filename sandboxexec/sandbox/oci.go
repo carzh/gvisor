@@ -229,10 +229,12 @@ func (cfg *bundleConfig) idMappings(namespaces []specs.LinuxNamespace) (uidMappi
 // valid ID.
 func checkIDMappings(kind string, mappings []specs.LinuxIDMapping) error {
 	for _, m := range mappings {
-		if m.Size == 0 ||
-			uint64(m.ContainerID)+uint64(m.Size) > math.MaxUint32 ||
+		if m.Size == 0 {
+			return fmt.Errorf("invalid %s mapping %+v: size must be positive", kind, m)
+		}
+		if uint64(m.ContainerID)+uint64(m.Size) > math.MaxUint32 ||
 			uint64(m.HostID)+uint64(m.Size) > math.MaxUint32 {
-			return fmt.Errorf("invalid %s mapping %+v", kind, m)
+			return fmt.Errorf("invalid %s mapping %+v: range extends past %s %d", kind, m, kind, uint32(math.MaxUint32-1))
 		}
 	}
 	return nil
@@ -354,18 +356,15 @@ func newBundle(cfg bundleConfig) (string, error) {
 	}
 
 	bundleDir := filepath.Join(cfg.RuntimeDir, cfg.ID)
-	createDir := bundleDir
-	if cfg.RootPath == "" {
-		createDir = filepath.Join(bundleDir, defaultRootfsDir)
-	}
-	if err := os.MkdirAll(createDir, 0755); err != nil {
+	if err := os.MkdirAll(bundleDir, 0755); err != nil {
 		return "", fmt.Errorf("failed to create bundle directories: %w", err)
 	}
 
 	// Write the spec to config.json. It can hold secrets, such as environment
 	// variables, so only the owner may read it. O_EXCL creates a new file, so
 	// no descriptor opened earlier can read it. O_EXCL also does not follow a
-	// symlink.
+	// symlink at config.json. Create config.json first, so that New changes
+	// nothing in a bundle directory that already holds one.
 	configPath := filepath.Join(bundleDir, "config.json")
 	configFile, err := os.OpenFile(configPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
@@ -381,6 +380,12 @@ func newBundle(cfg bundleConfig) (string, error) {
 		// Remove the file, so that a retry with the same ID can create it.
 		os.Remove(configPath)
 		return "", fmt.Errorf("failed to write config.json: %w", err)
+	}
+	if cfg.RootPath == "" {
+		if err := os.MkdirAll(filepath.Join(bundleDir, defaultRootfsDir), 0755); err != nil {
+			os.Remove(configPath)
+			return "", fmt.Errorf("failed to create bundle directories: %w", err)
+		}
 	}
 
 	return bundleDir, nil

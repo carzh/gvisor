@@ -151,6 +151,7 @@ func WithRuntimeDir(runtimeDir string) Option {
 }
 
 // WithID sets a specific sandbox ID. If not set, a unique ID will be generated automatically.
+// New fails if the runtime directory already holds a config.json for this ID.
 func WithID(id string) Option {
 	return func(o *Options) {
 		o.id = id
