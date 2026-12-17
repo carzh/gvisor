@@ -162,12 +162,21 @@ func (fd *tunFD) Write(ctx context.Context, src usermem.IOSequence, opts vfs.Wri
 	if maxSize < src.NumBytes() {
 		return 0, unix.EMSGSIZE
 	}
-	view := buffer.NewView(int(src.NumBytes()))
-	if _, err := io.CopyN(view, src.Reader(ctx), src.NumBytes()); err != nil {
-		view.Release()
-		return 0, err
+	// maxSize can exceed buffer.MaxChunkSize, so copy in pooled chunks.
+	var data buffer.Buffer
+	r := src.Reader(ctx)
+	for remaining := src.NumBytes(); remaining > 0; {
+		n := min(remaining, buffer.MaxChunkSize)
+		view := buffer.NewView(int(n))
+		if _, err := io.CopyN(view, r, n); err != nil {
+			view.Release()
+			data.Release()
+			return 0, err
+		}
+		data.Append(view)
+		remaining -= n
 	}
-	return fd.device.Write(buffer.MakeWithView(view))
+	return fd.device.Write(data)
 }
 
 // Readiness implements watier.Waitable.Readiness.
