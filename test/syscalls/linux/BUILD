@@ -3178,6 +3178,8 @@ cc_binary(
     linkstatic = 1,
     malloc = "//test/util:errno_safe_allocator",
     deps = select_gtest() + [
+        "//test/util:posix_error",
+        "//test/util:signal_util",
         "//test/util:test_main",
         "//test/util:test_util",
     ],
@@ -3193,7 +3195,6 @@ cc_binary(
     linkstatic = 1,
     malloc = "//test/util:errno_safe_allocator",
     deps = select_gtest() + [
-        "//test/util:cleanup",
         "//test/util:fs_util",
         "//test/util:logging",
         "//test/util:multiprocess_util",
@@ -3427,6 +3428,7 @@ cc_library(
         "//test/util:temp_path",
         "//test/util:test_util",
         "//test/util:thread_util",
+        "@com_google_absl//absl/strings:string_view",
         "@com_google_absl//absl/time",
     ],
     alwayslink = 1,
