@@ -150,7 +150,16 @@ func (s *Socket) GetSockOpt(t *kernel.Task, level, name int, _ hostarch.Addr, ou
 	if level != linux.SOL_SOCKET {
 		return nil, syserr.ErrEndpointOperation
 	}
-	return netstack.GetSockOptSocket(t, s, s.ep, linux.AF_UNIX, s.ep.Type(), name, outLen)
+	return netstack.GetSockOptSocket(t, s.networkNamespace(t), s, s.ep, linux.AF_UNIX, s.ep.Type(), name, outLen)
+}
+
+// networkNamespace returns the network namespace of the socket. Sockets
+// imported from the host have no namespace and belong to the root namespace.
+func (s *Socket) networkNamespace(t *kernel.Task) *inet.Namespace {
+	if s.namespace == nil {
+		return t.Kernel().RootNetworkNamespace()
+	}
+	return s.namespace
 }
 
 // blockingAccept implements a blocking version of accept(2), that is, if no
@@ -393,7 +402,7 @@ func (s *Socket) SetSockOpt(t *kernel.Task, level int, name int, optVal []byte) 
 	if level != linux.SOL_SOCKET {
 		return syserr.ErrEndpointOperation
 	}
-	return netstack.SetSockOptSocket(t, s, s.ep, name, optVal)
+	return netstack.SetSockOptSocket(t, s.networkNamespace(t), s, s.ep, name, optVal)
 }
 
 // provider is a unix domain socket provider.

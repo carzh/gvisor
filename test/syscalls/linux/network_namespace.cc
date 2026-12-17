@@ -24,15 +24,18 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 #include "test/syscalls/linux/ip_socket_test_util.h"
+#include "test/syscalls/linux/iptables.h"
 #include "test/syscalls/linux/socket_netlink_route_util.h"
 #include "test/syscalls/linux/socket_netlink_util.h"
 #include "test/util/cleanup.h"
@@ -495,6 +498,125 @@ TEST(NetworkNamespaceTest, CloneNewNetWithCloneNewUserDoesNotNeedCapSysAdmin) {
         _exit(0);
       }),
       IsPosixErrorOkAndHolds(0));
+}
+
+// A socket belongs to the network namespace that created it, as do sockets
+// accepted from it. Options that report per-namespace defaults read that
+// namespace, not the namespace of the calling thread.
+TEST(NetworkNamespaceTest, SocketOptionsUseSocketNamespace) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+
+  // Non-root network namespaces are recreated from scratch on restore.
+  // TODO(gvisor.dev/issue/4595): enable cooperative save tests.
+  const DisableSave ds;
+
+  FileDescriptor udp4, udp6, listener, client;
+  ScopedThread t([&] {
+    ASSERT_THAT(unshare(CLONE_NEWNET), SyscallSucceedsWithValue(0));
+    Link lo = ASSERT_NO_ERRNO_AND_VALUE(LoopbackLink());
+    ASSERT_NO_ERRNO(LinkChangeFlags(lo.index, IFF_UP, IFF_UP));
+
+    udp4 = ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET, SOCK_DGRAM, 0));
+    udp6 = ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET6, SOCK_DGRAM, 0));
+
+    struct sockaddr_in addr = {};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t addrlen = sizeof(addr);
+    listener = ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET, SOCK_STREAM, 0));
+    ASSERT_THAT(bind(listener.get(), AsSockAddr(&addr), addrlen),
+                SyscallSucceeds());
+    ASSERT_THAT(listen(listener.get(), 1), SyscallSucceeds());
+    ASSERT_THAT(getsockname(listener.get(), AsSockAddr(&addr), &addrlen),
+                SyscallSucceeds());
+    client = ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET, SOCK_STREAM, 0));
+    ASSERT_THAT(connect(client.get(), AsSockAddr(&addr), addrlen),
+                SyscallSucceeds());
+  });
+  t.Join();
+  ASSERT_FALSE(HasFatalFailure());
+
+  // This thread is still in the original network namespace.
+  FileDescriptor accepted =
+      ASSERT_NO_ERRNO_AND_VALUE(Accept(listener.get(), nullptr, nullptr));
+
+  constexpr int kDefaultTTL = 64;
+  struct {
+    int fd;
+    int level;
+    int name;
+  } const opts[] = {
+      {udp4.get(), SOL_IP, IP_TTL},
+      {accepted.get(), SOL_IP, IP_TTL},
+      {udp6.get(), SOL_IPV6, IPV6_UNICAST_HOPS},
+  };
+  for (const auto& opt : opts) {
+    int v = 0;
+    socklen_t len = sizeof(v);
+    EXPECT_THAT(getsockopt(opt.fd, opt.level, opt.name, &v, &len),
+                SyscallSucceeds());
+    EXPECT_EQ(len, sizeof(v));
+    EXPECT_EQ(v, kDefaultTTL);
+  }
+
+  // iptables options read the tables of the socket's namespace.
+  struct {
+    int fd;
+    int level;
+    int name;
+  } const ipt_opts[] = {
+      {udp4.get(), SOL_IP, IPT_SO_GET_INFO},
+      {udp6.get(), SOL_IPV6, IP6T_SO_GET_INFO},
+  };
+  for (const auto& opt : ipt_opts) {
+    struct ipt_getinfo info = {};
+    snprintf(info.name, XT_TABLE_MAXNAMELEN, "%s", "nat");
+    socklen_t len = sizeof(info);
+    EXPECT_THAT(getsockopt(opt.fd, opt.level, opt.name, &info, &len),
+                SyscallSucceeds());
+  }
+}
+
+// Socket options check capabilities in the user namespace that owns the
+// socket's network namespace, not the namespace of the calling process.
+TEST(NetworkNamespaceTest, SocketOptionCapabilitiesUseSocketNamespace) {
+  constexpr int kMarkAllowed = 2;
+  // hostinet sockets do not support SO_MARK.
+  const bool hostinet = IsRunningWithHostinet();
+  // Fork to avoid changing the namespaces of the original test process.
+  const int status = ASSERT_NO_ERRNO_AND_VALUE(InForkedProcess([&] {
+    const int udp = socket(AF_INET, SOCK_DGRAM, 0);
+    TEST_CHECK_SUCCESS(udp);
+    const int uds = socket(AF_UNIX, SOCK_DGRAM, 0);
+    TEST_CHECK_SUCCESS(uds);
+
+    // The process gets capabilities only in the new user namespace, which owns
+    // the new network namespace.
+    TEST_CHECK_SUCCESS(unshare(CLONE_NEWUSER | CLONE_NEWNET));
+
+    const int mark = 1;
+    for (int fd : {udp, uds}) {
+      if (fd == udp && hostinet) {
+        continue;
+      }
+      if (setsockopt(fd, SOL_SOCKET, SO_MARK, &mark, sizeof(mark)) == 0) {
+        _exit(kMarkAllowed);
+      }
+      TEST_CHECK(errno == EPERM);
+    }
+    const int child_udp = socket(AF_INET, SOCK_DGRAM, 0);
+    TEST_CHECK_SUCCESS(child_udp);
+    TEST_CHECK_SUCCESS(
+        setsockopt(child_udp, SOL_SOCKET, SO_MARK, &mark, sizeof(mark)));
+    _exit(0);
+  }));
+  if (status == W_EXITCODE(kMarkAllowed, 0) &&
+      GvisorPlatform() == Platform::kNative) {
+    // Some kernels or cgroup policies allow SO_MARK without these capabilities.
+    GTEST_SKIP() << "SO_MARK was allowed without CAP_NET_ADMIN or CAP_NET_RAW";
+  }
+  EXPECT_EQ(status, 0);
 }
 
 }  // namespace

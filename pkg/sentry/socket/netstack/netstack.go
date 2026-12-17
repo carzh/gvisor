@@ -475,13 +475,17 @@ type sock struct {
 
 var _ = socket.Socket(&sock{})
 
-// New creates a new endpoint socket.
+// New creates a new endpoint socket in t's network namespace.
 func New(t *kernel.Task, family int, skType linux.SockType, protocol int, queue *waiter.Queue, endpoint tcpip.Endpoint) (*vfs.FileDescription, *syserr.Error) {
+	return newWithNamespace(t, t.NetworkNamespace(), family, skType, protocol, queue, endpoint)
+}
+
+// newWithNamespace creates a new endpoint socket in namespace.
+func newWithNamespace(t *kernel.Task, namespace *inet.Namespace, family int, skType linux.SockType, protocol int, queue *waiter.Queue, endpoint tcpip.Endpoint) (*vfs.FileDescription, *syserr.Error) {
 	mnt := t.Kernel().SocketMount()
 	d := sockfs.NewDentry(t, mnt)
 	defer d.DecRef(t)
 
-	namespace := t.NetworkNamespace()
 	s := &sock{
 		Queue:     queue,
 		family:    family,
@@ -635,7 +639,7 @@ func (s *sock) Accept(t *kernel.Task, peerRequested bool, flags int, blocking bo
 		}
 	}
 
-	ns, err := New(t, s.family, s.skType, s.protocol, wq, ep)
+	ns, err := newWithNamespace(t, s.namespace, s.family, s.skType, s.protocol, wq, ep)
 	if err != nil {
 		return 0, nil, 0, err
 	}
@@ -698,7 +702,7 @@ func (s *sock) GetSockOpt(t *kernel.Task, level, name int, outPtr hostarch.Addr,
 
 	switch level {
 	case linux.SOL_SOCKET:
-		return GetSockOptSocket(t, s, s.Endpoint, s.family, s.skType, name, outLen)
+		return GetSockOptSocket(t, s.namespace, s, s.Endpoint, s.family, s.skType, name, outLen)
 
 	case linux.SOL_TCP:
 		return s.getSockOptTCP(t, s.Endpoint, name, outLen)
@@ -756,7 +760,7 @@ func (s *sock) SetSockOpt(t *kernel.Task, level int, name int, optVal []byte) *s
 
 	switch level {
 	case linux.SOL_SOCKET:
-		return SetSockOptSocket(t, s, s.Endpoint, name, optVal)
+		return SetSockOptSocket(t, s.namespace, s, s.Endpoint, name, optVal)
 
 	case linux.SOL_TCP:
 		return s.setSockOptTCP(t, s.Endpoint, name, optVal)
@@ -1037,7 +1041,9 @@ func boolToInt32(v bool) int32 {
 }
 
 // GetSockOptSocket handles linux getsockopt(2) when level is SOL_SOCKET.
-func GetSockOptSocket(t *kernel.Task, s socket.Socket, ep commonEndpoint, family int, _ linux.SockType, name, outLen int) (marshal.Marshallable, *syserr.Error) {
+//
+// netns is the socket's network namespace and must not be nil.
+func GetSockOptSocket(t *kernel.Task, netns *inet.Namespace, s socket.Socket, ep commonEndpoint, family int, _ linux.SockType, name, outLen int) (marshal.Marshallable, *syserr.Error) {
 	// TODO(b/124056281): Stop rejecting short optLen values in getsockopt.
 	switch name {
 	case linux.SO_ERROR:
@@ -1122,7 +1128,7 @@ func GetSockOptSocket(t *kernel.Task, s socket.Socket, ep commonEndpoint, family
 		if outLen < linux.IFNAMSIZ {
 			return nil, syserr.ErrInvalidArgument
 		}
-		s := t.NetworkContext()
+		s := netns.Stack()
 		if s == nil {
 			return nil, syserr.ErrNoDevice
 		}
@@ -1444,11 +1450,28 @@ func (s *sock) getSockOptICMPv6(t *kernel.Task, ep commonEndpoint, name int, out
 	return nil, syserr.ErrProtocolNotAvailable
 }
 
-func defaultTTL(t *kernel.Task, network tcpip.NetworkProtocolNumber) (primitive.Int32, tcpip.Error) {
-	var opt tcpip.DefaultTTLOption
-	stack := inet.StackFromContext(t)
-	if err := stack.(*Stack).Stack.NetworkProtocolOption(network, &opt); err != nil {
+// stack returns the netstack Stack of the socket's network namespace, which
+// can differ from the network namespace of the calling task.
+func (s *sock) stack() (*Stack, *syserr.Error) {
+	stk := s.namespace.Stack()
+	if stk == nil {
+		return nil, syserr.ErrNoDevice
+	}
+	nstk, ok := stk.(*Stack)
+	if !ok {
+		return nil, errStackType
+	}
+	return nstk, nil
+}
+
+func (s *sock) defaultTTL(network tcpip.NetworkProtocolNumber) (primitive.Int32, *syserr.Error) {
+	stk, err := s.stack()
+	if err != nil {
 		return 0, err
+	}
+	var opt tcpip.DefaultTTLOption
+	if err := stk.Stack.NetworkProtocolOption(network, &opt); err != nil {
+		return 0, syserr.TranslateNetstackError(err)
 	}
 	return primitive.Int32(opt), nil
 }
@@ -1500,10 +1523,11 @@ func (s *sock) getSockOptIPv6(t *kernel.Task, ep commonEndpoint, name int, outPt
 		// Fill in the default value, if needed.
 		vP := primitive.Int32(v)
 		if vP == -1 {
-			vP, err = defaultTTL(t, header.IPv6ProtocolNumber)
-			if err != nil {
-				return nil, syserr.TranslateNetstackError(err)
+			def, serr := s.defaultTTL(header.IPv6ProtocolNumber)
+			if serr != nil {
+				return nil, serr
 			}
+			vP = def
 		}
 
 		return &vP, nil
@@ -1594,11 +1618,11 @@ func (s *sock) getSockOptIPv6(t *kernel.Task, ep commonEndpoint, name int, outPt
 			return nil, syserr.ErrInvalidArgument
 		}
 
-		stk := inet.StackFromContext(t)
-		if stk == nil {
-			return nil, syserr.ErrNoDevice
+		stk, err := s.stack()
+		if err != nil {
+			return nil, err
 		}
-		info, err := netfilter.GetInfo(t, stk.(*Stack).Stack, outPtr, true)
+		info, err := netfilter.GetInfo(t, stk.Stack, outPtr, true)
 		if err != nil {
 			return nil, err
 		}
@@ -1614,11 +1638,11 @@ func (s *sock) getSockOptIPv6(t *kernel.Task, ep commonEndpoint, name int, outPt
 			return nil, syserr.ErrNotPermitted
 		}
 
-		stk := inet.StackFromContext(t)
-		if stk == nil {
-			return nil, syserr.ErrNoDevice
+		stk, err := s.stack()
+		if err != nil {
+			return nil, err
 		}
-		entries, err := netfilter.GetEntries6(t, stk.(*Stack).Stack, outPtr, outLen)
+		entries, err := netfilter.GetEntries6(t, stk.Stack, outPtr, outLen)
 		if err != nil {
 			return nil, err
 		}
@@ -1633,9 +1657,8 @@ func (s *sock) getSockOptIPv6(t *kernel.Task, ep commonEndpoint, name int, outPt
 			return nil, syserr.ErrNotPermitted
 		}
 
-		stk := inet.StackFromContext(t)
-		if stk == nil {
-			return nil, syserr.ErrNoDevice
+		if _, err := s.stack(); err != nil {
+			return nil, err
 		}
 
 		// Get the highest support matcher revision.
@@ -1655,9 +1678,8 @@ func (s *sock) getSockOptIPv6(t *kernel.Task, ep commonEndpoint, name int, outPt
 			return nil, syserr.ErrNotPermitted
 		}
 
-		stk := inet.StackFromContext(t)
-		if stk == nil {
-			return nil, syserr.ErrNoDevice
+		if _, err := s.stack(); err != nil {
+			return nil, err
 		}
 		ret, err := netfilter.TargetRevision(t, outPtr, header.IPv6ProtocolNumber)
 		if err != nil {
@@ -1702,10 +1724,11 @@ func (s *sock) getSockOptIP(t *kernel.Task, ep commonEndpoint, name int, outPtr 
 		// Fill in the default value, if needed.
 		vP := primitive.Int32(v)
 		if vP == 0 {
-			vP, err = defaultTTL(t, header.IPv4ProtocolNumber)
-			if err != nil {
-				return nil, syserr.TranslateNetstackError(err)
+			def, serr := s.defaultTTL(header.IPv4ProtocolNumber)
+			if serr != nil {
+				return nil, serr
 			}
+			vP = def
 		}
 
 		return &vP, nil
@@ -1832,11 +1855,11 @@ func (s *sock) getSockOptIP(t *kernel.Task, ep commonEndpoint, name int, outPtr 
 			return nil, syserr.ErrInvalidArgument
 		}
 
-		stk := inet.StackFromContext(t)
-		if stk == nil {
-			return nil, syserr.ErrNoDevice
+		stk, err := s.stack()
+		if err != nil {
+			return nil, err
 		}
-		info, err := netfilter.GetInfo(t, stk.(*Stack).Stack, outPtr, false)
+		info, err := netfilter.GetInfo(t, stk.Stack, outPtr, false)
 		if err != nil {
 			return nil, err
 		}
@@ -1851,11 +1874,11 @@ func (s *sock) getSockOptIP(t *kernel.Task, ep commonEndpoint, name int, outPtr 
 			return nil, syserr.ErrNotPermitted
 		}
 
-		stk := inet.StackFromContext(t)
-		if stk == nil {
-			return nil, syserr.ErrNoDevice
+		stk, err := s.stack()
+		if err != nil {
+			return nil, err
 		}
-		entries, err := netfilter.GetEntries4(t, stk.(*Stack).Stack, outPtr, outLen)
+		entries, err := netfilter.GetEntries4(t, stk.Stack, outPtr, outLen)
 		if err != nil {
 			return nil, err
 		}
@@ -1870,9 +1893,8 @@ func (s *sock) getSockOptIP(t *kernel.Task, ep commonEndpoint, name int, outPtr 
 			return nil, syserr.ErrNotPermitted
 		}
 
-		stk := inet.StackFromContext(t)
-		if stk == nil {
-			return nil, syserr.ErrNoDevice
+		if _, err := s.stack(); err != nil {
+			return nil, err
 		}
 
 		// Get the highest support matcher revision.
@@ -1892,9 +1914,8 @@ func (s *sock) getSockOptIP(t *kernel.Task, ep commonEndpoint, name int, outPtr 
 			return nil, syserr.ErrNotPermitted
 		}
 
-		stk := inet.StackFromContext(t)
-		if stk == nil {
-			return nil, syserr.ErrNoDevice
+		if _, err := s.stack(); err != nil {
+			return nil, err
 		}
 		ret, err := netfilter.TargetRevision(t, outPtr, header.IPv4ProtocolNumber)
 		if err != nil {
@@ -1993,7 +2014,9 @@ func incrementBadSetSocketOptionMetric(t *kernel.Task, fieldValue *metric.FieldV
 }
 
 // SetSockOptSocket handles linux setsockopt(2) when level is SOL_SOCKET.
-func SetSockOptSocket(t *kernel.Task, s socket.Socket, ep commonEndpoint, name int, optVal []byte) *syserr.Error {
+//
+// netns is the socket's network namespace and must not be nil.
+func SetSockOptSocket(t *kernel.Task, netns *inet.Namespace, s socket.Socket, ep commonEndpoint, name int, optVal []byte) *syserr.Error {
 	switch name {
 	case linux.SO_SNDBUF:
 		if len(optVal) < sizeOfInt32 {
@@ -2056,7 +2079,7 @@ func SetSockOptSocket(t *kernel.Task, s socket.Socket, ep commonEndpoint, name i
 		// and upstream commit c427bfec18f2 ("net: core: enable SO_BINDTODEVICE for
 		// non-root users").
 		if ep.SocketOptions().GetBindToDevice() != 0 &&
-			!t.HasCapabilityIn(linux.CAP_NET_RAW, t.NetworkNamespace().UserNamespace()) {
+			!t.HasCapabilityIn(linux.CAP_NET_RAW, netns.UserNamespace()) {
 			return syserr.ErrNotPermitted
 		}
 		n := bytes.IndexByte(optVal, 0)
@@ -2067,7 +2090,7 @@ func SetSockOptSocket(t *kernel.Task, s socket.Socket, ep commonEndpoint, name i
 		if name == "" {
 			return syserr.TranslateNetstackError(ep.SocketOptions().SetBindToDevice(0))
 		}
-		s := t.NetworkContext()
+		s := netns.Stack()
 		if s == nil {
 			return syserr.ErrNoDevice
 		}
@@ -2165,7 +2188,7 @@ func SetSockOptSocket(t *kernel.Task, s socket.Socket, ep commonEndpoint, name i
 
 	case linux.SO_ATTACH_FILTER:
 		if socket.IsTCP(s) &&
-			!t.HasCapabilityIn(linux.CAP_NET_ADMIN, t.NetworkNamespace().UserNamespace()) {
+			!t.HasCapabilityIn(linux.CAP_NET_ADMIN, netns.UserNamespace()) {
 			return syserr.ErrNotPermitted
 		}
 		incrementBadSetSocketOptionMetric(t, &socketLevelSocketFieldValue, name)
@@ -2187,7 +2210,7 @@ func SetSockOptSocket(t *kernel.Task, s socket.Socket, ep commonEndpoint, name i
 		ep.SocketOptions().SetRcvlowat(int32(v))
 		return nil
 	case linux.SO_MARK:
-		ns := t.NetworkNamespace().UserNamespace()
+		ns := netns.UserNamespace()
 		if !t.HasCapabilityIn(linux.CAP_NET_RAW, ns) &&
 			!t.HasCapabilityIn(linux.CAP_NET_ADMIN, ns) {
 			return syserr.ErrNotPermitted
@@ -2630,12 +2653,11 @@ func (s *sock) setSockOptIPv6(t *kernel.Task, ep commonEndpoint, name int, optVa
 			return syserr.ErrNotPermitted
 		}
 
-		stk := inet.StackFromContext(t)
-		if stk == nil {
-			return syserr.ErrNoDevice
+		stk, err := s.stack()
+		if err != nil {
+			return err
 		}
-		// Stack must be a netstack stack.
-		return netfilter.SetEntries(t.Credentials().UserNamespace, stk.(*Stack).Stack, optVal, true)
+		return netfilter.SetEntries(t.Credentials().UserNamespace, stk.Stack, optVal, true)
 
 	case linux.IP6T_SO_SET_ADD_COUNTERS:
 		log.Infof("IP6T_SO_SET_ADD_COUNTERS is not supported")
@@ -2927,12 +2949,11 @@ func (s *sock) setSockOptIP(t *kernel.Task, ep commonEndpoint, name int, optVal 
 			return syserr.ErrNotPermitted
 		}
 
-		stk := inet.StackFromContext(t)
-		if stk == nil {
-			return syserr.ErrNoDevice
+		stk, err := s.stack()
+		if err != nil {
+			return err
 		}
-		// Stack must be a netstack stack.
-		return netfilter.SetEntries(t.Credentials().UserNamespace, stk.(*Stack).Stack, optVal, false)
+		return netfilter.SetEntries(t.Credentials().UserNamespace, stk.Stack, optVal, false)
 
 	case linux.IP_MTU_DISCOVER:
 		if len(optVal) == 0 {
