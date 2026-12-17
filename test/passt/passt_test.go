@@ -79,7 +79,7 @@ const (
 	udpDNSAttempts       = 3
 	udpDNSAttemptTimeout = 1500 * time.Millisecond
 
-	// commandTimeout bounds each runsc command.
+	// commandTimeout bounds the runsc commands of each test.
 	commandTimeout = 2 * time.Minute
 
 	// doneLine is the last line that the workload prints.
@@ -90,6 +90,12 @@ const (
 	// match passtMAC in runsc/sandbox/passt.go.
 	passtMAC = "02:02:02:02:02:03"
 	// LINT.ThenChange(../../runsc/sandbox/passt.go:passt_mac)
+
+	// LINT.IfChange(passt_gateway)
+	// passtGateway is the sandbox gateway that runsc passes to passt. It
+	// must match passtGateway in runsc/sandbox/passt.go.
+	passtGateway = "10.0.2.2"
+	// LINT.ThenChange(../../runsc/sandbox/passt.go:passt_gateway)
 )
 
 // init runs the workload when the test binary is started in the sandbox. Each
@@ -125,16 +131,16 @@ func init() {
 	os.Exit(0)
 }
 
-func runWorkloadCheck(name, addr string) string {
+func runWorkloadCheck(name, val string) string {
 	switch name {
 	case "tcpdns":
-		return tcpDNS(addr)
+		return tcpDNS(val)
 	case "udpdns":
-		return udpDNS(addr)
+		return udpDNS(val)
 	case "resolv":
 		return checkResolvConf()
 	default:
-		return probeListener(addr)
+		return probeListener(val)
 	}
 }
 
@@ -162,8 +168,8 @@ func probeListener(val string) string {
 	return "ok"
 }
 
-// tcpDNS sends a DNS query for google.com over TCP and reads the reply header,
-// verifying that TCP payload bytes flow in both directions.
+// tcpDNS sends a DNS query for google.com over TCP and checks the transaction
+// ID of the reply, verifying that TCP payload bytes flow in both directions.
 func tcpDNS(addr string) string {
 	conn, err := net.DialTimeout("tcp", addr, dialTimeout)
 	if err != nil {
@@ -225,7 +231,9 @@ func udpDNS(addr string) string {
 
 // checkResolvConf checks that "runsc --rootless do" mounted a read-only file
 // at the resolved path of /etc/resolv.conf, that the file lists only
-// non-loopback IPv4 nameservers, and that one of them answers a DNS query.
+// non-loopback, specified IPv4 nameservers, and that the Go resolver returns
+// NS records through them. An NS lookup always queries DNS (never /etc/hosts)
+// and honors resolv.conf options such as use-vc.
 func checkResolvConf() string {
 	path, err := filepath.EvalSymlinks("/etc/resolv.conf")
 	if err != nil {
@@ -238,29 +246,32 @@ func checkResolvConf() string {
 	if err != nil {
 		return fmt.Sprintf("fail: read %s: %v", path, err)
 	}
-	var nameservers []string
+	hasNameserver := false
 	for _, line := range strings.Split(string(data), "\n") {
 		fields := strings.Fields(line)
 		if len(fields) >= 2 && fields[0] == "nameserver" {
-			ip := net.ParseIP(fields[1])
-			if ip == nil || ip.To4() == nil || ip.IsLoopback() {
+			addr, err := netip.ParseAddr(fields[1])
+			if err != nil || !addr.Is4() || addr.IsLoopback() || addr.IsUnspecified() {
 				return fmt.Sprintf("fail: unreachable nameserver %q in %s", fields[1], path)
 			}
-			nameservers = append(nameservers, fields[1])
+			hasNameserver = true
 		}
 	}
-	if len(nameservers) == 0 {
+	if !hasNameserver {
 		return fmt.Sprintf("fail: no nameserver in %s: %q", path, data)
 	}
-	var results []string
-	for _, ns := range nameservers {
-		res := udpDNS(net.JoinHostPort(ns, "53"))
-		if res == "ok" {
-			return "ok"
-		}
-		results = append(results, ns+": "+res)
+	// Go's resolver defaults allow up to 3 nameservers with 2 attempts of
+	// 5s each, and runsc do keeps host resolver options that can raise this.
+	ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
+	defer cancel()
+	ns, err := (&net.Resolver{PreferGo: true}).LookupNS(ctx, "google.com.")
+	if err != nil {
+		return fmt.Sprintf("fail: NS lookup via %s: %v", path, err)
 	}
-	return fmt.Sprintf("fail: no nameserver in %s answered: %s", path, strings.Join(results, "; "))
+	if len(ns) == 0 {
+		return fmt.Sprintf("fail: NS lookup via %s returned no records", path)
+	}
+	return "ok"
 }
 
 // checkReadOnlyMount returns "ok" if the topmost mount at path in
@@ -422,7 +433,7 @@ func hostIPv4() net.IP {
 		return nil
 	}
 	guestIP := sandbox.PasstGuestIPv4()
-	gatewayIP := [4]byte{10, 0, 2, 2}
+	gatewayIP := netip.MustParseAddr(passtGateway).As4()
 	for _, iface := range ifaces {
 		if iface.Flags&net.FlagUp == 0 {
 			continue
@@ -451,7 +462,7 @@ func hostIPv4() net.IP {
 }
 
 // checkOutput checks that the workload finished, every check in wantOK
-// succeeded, every check in wantFail failed, and the host listener accepted no
+// succeeded, every check in wantFail failed, and the host listeners accepted no
 // connections.
 func (e *env) checkOutput(t *testing.T, out string, wantOK, wantFail []string) {
 	t.Helper()
@@ -500,7 +511,7 @@ func (e *env) checkOutput(t *testing.T, out string, wantOK, wantFail []string) {
 func debugFlags(t *testing.T) []string {
 	// A trailing "/" makes --debug-log a directory for per-command logs.
 	logDir := t.TempDir() + "/"
-	if dir, ok := os.LookupEnv("TEST_UNDECLARED_OUTPUTS_DIR"); ok {
+	if dir := os.Getenv("TEST_UNDECLARED_OUTPUTS_DIR"); dir != "" {
 		logDir = filepath.Join(dir, strings.ReplaceAll(t.Name(), "/", "_")) + "/"
 	}
 	return []string{"--debug", "--debug-log=" + logDir}
@@ -516,7 +527,8 @@ func (e *env) runscFlags(t *testing.T, rootDir string, extra ...string) []string
 	return append(flags, extra...)
 }
 
-// runscCmd returns a runsc command.
+// runscCmd returns a runsc command. WaitDelay keeps a leaked stdio pipe from
+// blocking Run after ctx is done.
 func (e *env) runscCmd(ctx context.Context, args ...string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, e.runsc, args...)
 	cmd.WaitDelay = 10 * time.Second
@@ -628,15 +640,19 @@ func scanProcesses(id string) procSnapshot {
 		if err != nil || len(cmdline) == 0 {
 			continue
 		}
+		args := strings.Split(strings.TrimRight(string(cmdline), "\x00"), "\x00")
+		isPasst := filepath.Base(args[0]) == "passt" && strings.Contains(string(cmdline), passtMAC)
+		isNetgofer := args[0] == "runsc-netgofer" && (id == "" || args[len(args)-1] == id)
+		if !isPasst && !isNetgofer {
+			continue
+		}
 		key := procKey(e.Name())
 		if key == "" {
 			continue
 		}
-		args := strings.Split(strings.TrimRight(string(cmdline), "\x00"), "\x00")
-		switch {
-		case filepath.Base(args[0]) == "passt" && strings.Contains(string(cmdline), passtMAC):
+		if isPasst {
 			snap.passt[key] = true
-		case args[0] == "runsc-netgofer" && (id == "" || args[len(args)-1] == id):
+		} else {
 			snap.netgofer[key] = true
 		}
 	}
@@ -697,7 +713,7 @@ func TestImplicitRootlessCreateStart(t *testing.T) {
 		"tcpdns=" + e.target,
 		"udpdns=" + e.target,
 		// passt runs with --no-map-gw, so the gateway is not host loopback.
-		"hostloopback=" + e.listener.probeArg(fmt.Sprintf("10.0.2.2:%d", e.listener.port())),
+		"hostloopback=" + e.listener.probeArg(fmt.Sprintf("%s:%d", passtGateway, e.listener.port())),
 	}
 	wantFail := []string{"hostloopback"}
 	if e.hostIP != nil {
@@ -823,8 +839,14 @@ func TestRootlessRun(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), commandTimeout)
 	defer cancel()
-	args := append(e.runscFlags(t, rootDir, "--rootless"), "run", "--bundle="+bundleDir, id)
-	out, err := e.runscCmd(ctx, args...).CombinedOutput()
+	flags := e.runscFlags(t, rootDir, "--rootless")
+	// If run times out after it starts the sandbox, "delete --force" stops it.
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		_ = e.runscCmd(ctx, append(append([]string{}, flags...), "delete", "--force", id)...).Run()
+	})
+	out, err := e.runscCmd(ctx, append(append([]string{}, flags...), "run", "--bundle="+bundleDir, id)...).CombinedOutput()
 	if err != nil {
 		t.Fatalf("runsc --rootless run failed: %v; output:\n%s", err, out)
 	}
@@ -835,7 +857,9 @@ func TestRootlessRun(t *testing.T) {
 // TestRootlessDo checks "runsc --rootless do" cannot reach a host loopback
 // listener by dialing 127.0.0.1 (see TestRootlessRun), mounts a read-only
 // /etc/resolv.conf whose nameservers answer DNS through passt, and cleans up
-// passt, netgofer, and its temporary files on exit. If passt is installed at
+// passt, netgofer, and its temporary files on exit. The NS lookup uses the
+// nameservers that runsc do writes (reachable host IPv4 nameservers,
+// systemd-resolved upstreams, or 8.8.8.8), not $PASST_E2E_TARGET. If passt is installed at
 // the default path, the test runs plain "runsc --rootless do" with no network
 // flags.
 func TestRootlessDo(t *testing.T) {

@@ -52,8 +52,10 @@ var (
 	// passtGuestAddr is the IPv4 address of the sandbox eth0.
 	passtGuestAddr = netip.AddrFrom4([4]byte{10, 0, 2, 15})
 
+	// LINT.IfChange(passt_gateway)
 	// passtGateway is the default gateway of the sandbox.
 	passtGateway = netip.AddrFrom4([4]byte{10, 0, 2, 2})
+	// LINT.ThenChange(../../test/passt/passt_test.go:passt_gateway)
 
 	// passtGuestMAC is the Ethernet address of the sandbox eth0. It matches
 	// PasstGuestMAC in runsc/gofer/net/passt.go.
