@@ -16,7 +16,6 @@
 package tundev
 
 import (
-	"io"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -162,19 +161,10 @@ func (fd *tunFD) Write(ctx context.Context, src usermem.IOSequence, opts vfs.Wri
 	if maxSize < src.NumBytes() {
 		return 0, unix.EMSGSIZE
 	}
-	// maxSize can exceed buffer.MaxChunkSize, so copy in pooled chunks.
 	var data buffer.Buffer
-	r := src.Reader(ctx)
-	for remaining := src.NumBytes(); remaining > 0; {
-		n := min(remaining, buffer.MaxChunkSize)
-		view := buffer.NewView(int(n))
-		if _, err := io.CopyN(view, r, n); err != nil {
-			view.Release()
-			data.Release()
-			return 0, err
-		}
-		data.Append(view)
-		remaining -= n
+	if _, err := data.WriteFromReader(src.Reader(ctx), src.NumBytes()); err != nil {
+		data.Release()
+		return 0, err
 	}
 	return fd.device.Write(data)
 }
