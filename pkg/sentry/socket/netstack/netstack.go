@@ -2657,7 +2657,7 @@ func (s *sock) setSockOptIPv6(t *kernel.Task, ep commonEndpoint, name int, optVa
 		if err != nil {
 			return err
 		}
-		return netfilter.SetEntries(t.Credentials().UserNamespace, stk.Stack, optVal, true)
+		return netfilter.SetEntries(s.namespace.UserNamespace(), stk.Stack, optVal, true)
 
 	case linux.IP6T_SO_SET_ADD_COUNTERS:
 		log.Infof("IP6T_SO_SET_ADD_COUNTERS is not supported")
@@ -2953,7 +2953,7 @@ func (s *sock) setSockOptIP(t *kernel.Task, ep commonEndpoint, name int, optVal 
 		if err != nil {
 			return err
 		}
-		return netfilter.SetEntries(t.Credentials().UserNamespace, stk.Stack, optVal, false)
+		return netfilter.SetEntries(s.namespace.UserNamespace(), stk.Stack, optVal, false)
 
 	case linux.IP_MTU_DISCOVER:
 		if len(optVal) == 0 {

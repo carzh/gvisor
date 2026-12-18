@@ -82,6 +82,13 @@ type CredentialsControlMessage interface {
 	Equals(CredentialsControlMessage) bool
 }
 
+// NetworkNamespace is a reference to a network namespace. It is implemented by
+// *inet.Namespace, which this package cannot import.
+type NetworkNamespace interface {
+	IncRef()
+	DecRef(ctx context.Context)
+}
+
 // A PeerCredentialer is a socket or endpoint that supports the SO_PEERCREDS socket
 // option.
 type PeerCredentialer interface {
@@ -214,10 +221,11 @@ type Endpoint interface {
 	// Connect connects this endpoint directly to another.
 	//
 	// This should be called on the client endpoint, and the (bound)
-	// endpoint passed in as a parameter.
+	// endpoint passed in as a parameter. netns is the network namespace of
+	// the client socket.
 	//
 	// The error codes are the same as Connect.
-	Connect(ctx context.Context, server BoundEndpoint) *syserr.Error
+	Connect(ctx context.Context, server BoundEndpoint, netns NetworkNamespace) *syserr.Error
 
 	// Shutdown closes the read and/or write end of the endpoint connection
 	// to its peer.
@@ -236,6 +244,13 @@ type Endpoint interface {
 	// peerAddr if not nil will be populated with the address of the connected
 	// peer on a successful accept.
 	Accept(ctx context.Context, peerAddr *Address) (Endpoint, *syserr.Error)
+
+	// TakeConnectorNetworkNamespace returns the network namespace of the
+	// socket whose connection created this endpoint, or nil if no socket in
+	// the sentry created it. Sockets accepted from a listening socket belong
+	// to this namespace. The caller takes ownership of the endpoint's
+	// reference, and later calls return nil.
+	TakeConnectorNetworkNamespace() NetworkNamespace
 
 	// Bind binds the endpoint to a specific local address and port.
 	// Specifying a NIC is optional.
@@ -310,7 +325,9 @@ type BoundEndpoint interface {
 	//
 	// This method will return syserr.ErrConnectionRefused on endpoints with a
 	// type that isn't SockStream or SockSeqpacket.
-	BidirectionalConnect(ctx context.Context, ep ConnectingEndpoint, returnConnect func(Receiver, Sender)) *syserr.Error
+	//
+	// netns is the network namespace of the socket that owns ep.
+	BidirectionalConnect(ctx context.Context, ep ConnectingEndpoint, netns NetworkNamespace, returnConnect func(Receiver, Sender)) *syserr.Error
 
 	// UnidirectionalConnect establishes a write-only connection to a unix
 	// endpoint.

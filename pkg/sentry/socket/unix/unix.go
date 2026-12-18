@@ -82,11 +82,16 @@ func isAbstract(path string) bool {
 // NewSockfsFile creates a new socket file in the global sockfs mount and
 // returns a corresponding file description.
 func NewSockfsFile(t *kernel.Task, ep transport.Endpoint, stype linux.SockType) (*vfs.FileDescription, *syserr.Error) {
+	return newSockfsFile(t, ep, stype, t.GetNetworkNamespace())
+}
+
+// newSockfsFile is like NewSockfsFile, but the socket belongs to ns. It takes
+// ownership of a reference on ns.
+func newSockfsFile(t *kernel.Task, ep transport.Endpoint, stype linux.SockType, ns *inet.Namespace) (*vfs.FileDescription, *syserr.Error) {
 	mnt := t.Kernel().SocketMount()
 	d := sockfs.NewDentry(t, mnt)
 	defer d.DecRef(t)
 
-	ns := t.GetNetworkNamespace()
 	fd, err := NewFileDescription(ep, stype, linux.O_RDWR, ns, mnt, d, &vfs.FileLocks{}, t.Credentials())
 	if err != nil {
 		ns.DecRef(t)
@@ -162,6 +167,19 @@ func (s *Socket) networkNamespace(t *kernel.Task) *inet.Namespace {
 	return s.namespace
 }
 
+// acceptedNetworkNamespace returns a reference on the network namespace of a
+// socket for ep, an endpoint accepted from s. As in Linux, the socket belongs
+// to the namespace of the connecting socket. Connections from outside the
+// sandbox belong to the namespace of s.
+func (s *Socket) acceptedNetworkNamespace(t *kernel.Task, ep transport.Endpoint) *inet.Namespace {
+	if ns, ok := ep.TakeConnectorNetworkNamespace().(*inet.Namespace); ok {
+		return ns
+	}
+	ns := s.networkNamespace(t)
+	ns.IncRef()
+	return ns
+}
+
 // blockingAccept implements a blocking version of accept(2), that is, if no
 // connections are ready to be accept, it will block until one becomes ready.
 func (s *Socket) blockingAccept(t *kernel.Task, peerAddr *transport.Address) (transport.Endpoint, *syserr.Error) {
@@ -205,7 +223,7 @@ func (s *Socket) Accept(t *kernel.Task, peerRequested bool, flags int, blocking 
 		}
 	}
 
-	ns, err := NewSockfsFile(t, ep, s.stype)
+	ns, err := newSockfsFile(t, ep, s.stype, s.acceptedNetworkNamespace(t, ep))
 	if err != nil {
 		return 0, nil, 0, err
 	}
@@ -656,7 +674,7 @@ func (s *Socket) Connect(t *kernel.Task, sockaddr []byte, blocking bool) *syserr
 	s.ep.SetPeerCreds(control.MakeCreds(t))
 
 	// Connect the server endpoint.
-	err = s.ep.Connect(t, ep)
+	err = s.ep.Connect(t, ep, s.networkNamespace(t))
 
 	if err == syserr.ErrWrongProtocolForSocket {
 		// Linux for abstract sockets returns ErrConnectionRefused

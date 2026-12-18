@@ -126,6 +126,14 @@ type connectionedEndpoint struct {
 	//
 	// boundSocketFD is protected by baseEndpoint.mu.
 	boundSocketFD BoundSocketFD `state:"nosave"`
+
+	// netns is the network namespace of the socket whose connection to a
+	// listening endpoint created this endpoint. It is nil for other
+	// endpoints. It holds a reference that TakeConnectorNetworkNamespace
+	// transfers or Close releases.
+	//
+	// netns is protected by baseEndpoint.endpointMutex.
+	netns NetworkNamespace
 }
 
 var (
@@ -266,7 +274,12 @@ func (e *connectionedEndpoint) Close(ctx context.Context) {
 		e.acceptedChan = nil
 		e.path = ""
 	}
+	netns := e.netns
+	e.netns = nil
 	e.Unlock()
+	if netns != nil {
+		netns.DecRef(ctx)
+	}
 	if acceptedChan != nil {
 		for n := range acceptedChan {
 			// When listener is closed, pending connections should receive
@@ -308,7 +321,7 @@ func (e *connectionedEndpoint) swapPeerCredsLocked(ctx context.Context, cend Con
 }
 
 // BidirectionalConnect implements BoundEndpoint.BidirectionalConnect.
-func (e *connectionedEndpoint) BidirectionalConnect(ctx context.Context, ce ConnectingEndpoint, returnConnect func(Receiver, Sender)) *syserr.Error {
+func (e *connectionedEndpoint) BidirectionalConnect(ctx context.Context, ce ConnectingEndpoint, netns NetworkNamespace, returnConnect func(Receiver, Sender)) *syserr.Error {
 	if ce.Type() != e.stype {
 		return syserr.ErrWrongProtocolForSocket
 	}
@@ -355,6 +368,10 @@ func (e *connectionedEndpoint) BidirectionalConnect(ctx context.Context, ce Conn
 		id:          e.idGenerator.UniqueID(),
 		idGenerator: e.idGenerator,
 		stype:       e.stype,
+		netns:       netns,
+	}
+	if netns != nil {
+		netns.IncRef()
 	}
 	ne.ops.InitHandler(ne, &stackHandler{}, getSendBufferLimits, getReceiveBufferLimits)
 	ne.ops.SetSendBufferSize(defaultBufferSize, false /* notify */)
@@ -421,7 +438,7 @@ func (e *connectionedEndpoint) UnidirectionalConnect(ctx context.Context) (Sende
 
 // Connect attempts to directly connect to another Endpoint.
 // Implements Endpoint.Connect.
-func (e *connectionedEndpoint) Connect(ctx context.Context, server BoundEndpoint) *syserr.Error {
+func (e *connectionedEndpoint) Connect(ctx context.Context, server BoundEndpoint, netns NetworkNamespace) *syserr.Error {
 	returnConnect := func(r Receiver, ce Sender) {
 		e.receiver = r
 		e.peer = ce
@@ -433,7 +450,7 @@ func (e *connectionedEndpoint) Connect(ctx context.Context, server BoundEndpoint
 		}
 	}
 
-	return server.BidirectionalConnect(ctx, e, returnConnect)
+	return server.BidirectionalConnect(ctx, e, netns, returnConnect)
 }
 
 // Listen starts listening on the connection.
@@ -769,4 +786,14 @@ func (e *connectionedEndpoint) SetPeerCreds(creds CredentialsControlMessage) {
 	e.Lock()
 	defer e.Unlock()
 	e.peerCreds = creds
+}
+
+// TakeConnectorNetworkNamespace implements
+// Endpoint.TakeConnectorNetworkNamespace.
+func (e *connectionedEndpoint) TakeConnectorNetworkNamespace() NetworkNamespace {
+	e.Lock()
+	defer e.Unlock()
+	netns := e.netns
+	e.netns = nil
+	return netns
 }

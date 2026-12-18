@@ -15,8 +15,6 @@
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <ifaddrs.h>
-#include <linux/capability.h>
-#include <linux/netlink.h>
 #include <net/if.h>
 #include <netinet/in.h>
 #include <sched.h>
@@ -24,13 +22,26 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
+
+// Linux headers must follow <net/if.h> and <netinet/in.h> to avoid conflicting
+// definitions.
+#include <linux/capability.h>
+#include <linux/in.h>
+#include <linux/in6.h>
+#include <linux/netfilter.h>
+#include <linux/netfilter/x_tables.h>
+#include <linux/netfilter_ipv4.h>
+#include <linux/netlink.h>
 
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
+#include <vector>
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
@@ -500,6 +511,77 @@ TEST(NetworkNamespaceTest, CloneNewNetWithCloneNewUserDoesNotNeedCapSysAdmin) {
       IsPosixErrorOkAndHolds(0));
 }
 
+// Reads the nat table info of the socket fd with the IPT_SO_GET_INFO or
+// IP6T_SO_GET_INFO option name at level. Returns 0 or -1 with errno set, like
+// getsockopt.
+int GetNatInfo(int fd, int level, int name, struct ipt_getinfo* info) {
+  *info = {};
+  snprintf(info->name, sizeof(info->name), "%s", "nat");
+  socklen_t len = sizeof(*info);
+  return getsockopt(fd, level, name, info, &len);
+}
+
+// Returns whether the nat table is available to the socket fd. Linux may lack
+// legacy iptables support, but gVisor always has the table.
+bool HaveNatTable(int fd, int level, int name) {
+  struct ipt_getinfo info;
+  if (GetNatInfo(fd, level, name, &info) == 0) {
+    return true;
+  }
+  EXPECT_FALSE(IsRunningOnGvisor()) << "getsockopt failed: " << strerror(errno);
+  return false;
+}
+
+// Prepends an ACCEPT rule to the PREROUTING chain of the nat table used by the
+// IPv4 socket fd.
+void PrependNatAcceptRule(int fd) {
+  struct ipt_getinfo info;
+  ASSERT_THAT(GetNatInfo(fd, SOL_IP, IPT_SO_GET_INFO, &info),
+              SyscallSucceeds());
+
+  socklen_t entries_len = sizeof(struct ipt_get_entries) + info.size;
+  std::vector<char> entries_buf(entries_len);
+  auto* entries = reinterpret_cast<struct ipt_get_entries*>(entries_buf.data());
+  snprintf(entries->name, sizeof(entries->name), "%s", "nat");
+  entries->size = info.size;
+  ASSERT_THAT(getsockopt(fd, SOL_IP, IPT_SO_GET_ENTRIES, entries, &entries_len),
+              SyscallSucceeds());
+
+  constexpr size_t kRuleSize =
+      sizeof(struct ipt_entry) + sizeof(struct ipt_standard_target);
+  std::vector<char> replace_buf(sizeof(struct ipt_replace) + kRuleSize +
+                                info.size);
+  auto* replace = reinterpret_cast<struct ipt_replace*>(replace_buf.data());
+  snprintf(replace->name, sizeof(replace->name), "%s", "nat");
+  replace->valid_hooks = info.valid_hooks;
+  replace->num_entries = info.num_entries + 1;
+  replace->size = kRuleSize + info.size;
+  for (int h = 0; h < NF_IP_NUMHOOKS; h++) {
+    if (info.valid_hooks & (1 << h)) {
+      replace->hook_entry[h] = info.hook_entry[h] + kRuleSize;
+      replace->underflow[h] = info.underflow[h] + kRuleSize;
+    }
+  }
+  // The new rule starts the PREROUTING chain.
+  replace->hook_entry[NF_IP_PRE_ROUTING] = 0;
+  std::vector<struct xt_counters> counters(info.num_entries);
+  replace->num_counters = info.num_entries;
+  replace->counters = counters.data();
+
+  char* rules = reinterpret_cast<char*>(replace->entries);
+  auto* rule = reinterpret_cast<struct ipt_entry*>(rules);
+  rule->target_offset = sizeof(struct ipt_entry);
+  rule->next_offset = kRuleSize;
+  auto* target = reinterpret_cast<struct ipt_standard_target*>(rule->elems);
+  target->target.u.user.target_size = sizeof(*target);
+  target->verdict = -NF_ACCEPT - 1;
+  memcpy(rules + kRuleSize, entries->entrytable, info.size);
+
+  ASSERT_THAT(
+      setsockopt(fd, SOL_IP, IPT_SO_SET_REPLACE, replace, replace_buf.size()),
+      SyscallSucceeds());
+}
+
 // A socket belongs to the network namespace that created it, as do sockets
 // accepted from it. Options that report per-namespace defaults read that
 // namespace, not the namespace of the calling thread.
@@ -512,6 +594,7 @@ TEST(NetworkNamespaceTest, SocketOptionsUseSocketNamespace) {
   const DisableSave ds;
 
   FileDescriptor udp4, udp6, listener, client;
+  bool have_nat4 = false, have_nat6 = false;
   ScopedThread t([&] {
     ASSERT_THAT(unshare(CLONE_NEWNET), SyscallSucceedsWithValue(0));
     Link lo = ASSERT_NO_ERRNO_AND_VALUE(LoopbackLink());
@@ -533,6 +616,9 @@ TEST(NetworkNamespaceTest, SocketOptionsUseSocketNamespace) {
     client = ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET, SOCK_STREAM, 0));
     ASSERT_THAT(connect(client.get(), AsSockAddr(&addr), addrlen),
                 SyscallSucceeds());
+
+    have_nat4 = HaveNatTable(udp4.get(), SOL_IP, IPT_SO_GET_INFO);
+    have_nat6 = HaveNatTable(udp6.get(), SOL_IPV6, IP6T_SO_GET_INFO);
   });
   t.Join();
   ASSERT_FALSE(HasFatalFailure());
@@ -562,19 +648,67 @@ TEST(NetworkNamespaceTest, SocketOptionsUseSocketNamespace) {
 
   // iptables options read the tables of the socket's namespace.
   struct {
+    bool available;
     int fd;
     int level;
     int name;
   } const ipt_opts[] = {
-      {udp4.get(), SOL_IP, IPT_SO_GET_INFO},
-      {udp6.get(), SOL_IPV6, IP6T_SO_GET_INFO},
+      {have_nat4, udp4.get(), SOL_IP, IPT_SO_GET_INFO},
+      {have_nat6, udp6.get(), SOL_IPV6, IP6T_SO_GET_INFO},
   };
   for (const auto& opt : ipt_opts) {
-    struct ipt_getinfo info = {};
-    snprintf(info.name, XT_TABLE_MAXNAMELEN, "%s", "nat");
-    socklen_t len = sizeof(info);
-    EXPECT_THAT(getsockopt(opt.fd, opt.level, opt.name, &info, &len),
+    if (!opt.available) {
+      continue;
+    }
+    struct ipt_getinfo info;
+    EXPECT_THAT(GetNatInfo(opt.fd, opt.level, opt.name, &info),
                 SyscallSucceeds());
+  }
+}
+
+// Changes to iptables through a socket apply to the tables of the socket's
+// namespace, not the namespace of the calling thread.
+TEST(NetworkNamespaceTest, IPTablesReplaceUsesSocketNamespace) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+
+  // Non-root network namespaces are recreated from scratch on restore.
+  // TODO(gvisor.dev/issue/4595): enable cooperative save tests.
+  const DisableSave ds;
+
+  FileDescriptor child;
+  bool have_nat = false;
+  ScopedThread t([&] {
+    ASSERT_THAT(unshare(CLONE_NEWNET), SyscallSucceedsWithValue(0));
+    child = ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET, SOCK_DGRAM, 0));
+    have_nat = HaveNatTable(child.get(), SOL_IP, IPT_SO_GET_INFO);
+  });
+  t.Join();
+  ASSERT_FALSE(HasFatalFailure());
+  SKIP_IF(!have_nat);
+
+  // This thread is still in the original network namespace. hostinet may not
+  // expose its tables.
+  FileDescriptor root =
+      ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET, SOCK_DGRAM, 0));
+  struct ipt_getinfo root_before = {};
+  const bool have_root_nat =
+      GetNatInfo(root.get(), SOL_IP, IPT_SO_GET_INFO, &root_before) == 0;
+
+  struct ipt_getinfo child_before = {};
+  ASSERT_THAT(GetNatInfo(child.get(), SOL_IP, IPT_SO_GET_INFO, &child_before),
+              SyscallSucceeds());
+  ASSERT_NO_FATAL_FAILURE(PrependNatAcceptRule(child.get()));
+
+  struct ipt_getinfo child_after = {};
+  ASSERT_THAT(GetNatInfo(child.get(), SOL_IP, IPT_SO_GET_INFO, &child_after),
+              SyscallSucceeds());
+  EXPECT_EQ(child_after.num_entries, child_before.num_entries + 1);
+  if (have_root_nat) {
+    struct ipt_getinfo root_after = {};
+    ASSERT_THAT(GetNatInfo(root.get(), SOL_IP, IPT_SO_GET_INFO, &root_after),
+                SyscallSucceeds());
+    EXPECT_EQ(root_after.num_entries, root_before.num_entries);
   }
 }
 
@@ -584,19 +718,42 @@ TEST(NetworkNamespaceTest, SocketOptionCapabilitiesUseSocketNamespace) {
   constexpr int kMarkAllowed = 2;
   // hostinet sockets do not support SO_MARK.
   const bool hostinet = IsRunningWithHostinet();
+  const struct sockaddr_un addr =
+      ASSERT_NO_ERRNO_AND_VALUE(UniqueUnixAddr(false, AF_UNIX));
+  const Cleanup unlink_addr([&] { unlink(addr.sun_path); });
   // Fork to avoid changing the namespaces of the original test process.
   const int status = ASSERT_NO_ERRNO_AND_VALUE(InForkedProcess([&] {
     const int udp = socket(AF_INET, SOCK_DGRAM, 0);
     TEST_CHECK_SUCCESS(udp);
     const int uds = socket(AF_UNIX, SOCK_DGRAM, 0);
     TEST_CHECK_SUCCESS(uds);
+    // Overwriting a device binding needs CAP_NET_RAW.
+    constexpr char kLoopback[] = "lo";
+    if (!hostinet) {
+      TEST_CHECK_SUCCESS(setsockopt(udp, SOL_SOCKET, SO_BINDTODEVICE, kLoopback,
+                                    sizeof(kLoopback)));
+    }
+
+    // Sockets accepted from listener belong to the namespace of the connecting
+    // socket.
+    const int listener = socket(AF_UNIX, SOCK_STREAM, 0);
+    TEST_CHECK_SUCCESS(listener);
+    TEST_CHECK_SUCCESS(bind(listener, AsSockAddr(&addr), sizeof(addr)));
+    TEST_CHECK_SUCCESS(listen(listener, 2));
+    const int old_conn = socket(AF_UNIX, SOCK_STREAM, 0);
+    TEST_CHECK_SUCCESS(old_conn);
 
     // The process gets capabilities only in the new user namespace, which owns
     // the new network namespace.
     TEST_CHECK_SUCCESS(unshare(CLONE_NEWUSER | CLONE_NEWNET));
 
+    // old_conn still belongs to the original namespace.
+    TEST_CHECK_SUCCESS(connect(old_conn, AsSockAddr(&addr), sizeof(addr)));
+    const int old_accepted = accept(listener, nullptr, nullptr);
+    TEST_CHECK_SUCCESS(old_accepted);
+
     const int mark = 1;
-    for (int fd : {udp, uds}) {
+    for (int fd : {udp, uds, old_accepted}) {
       if (fd == udp && hostinet) {
         continue;
       }
@@ -605,10 +762,27 @@ TEST(NetworkNamespaceTest, SocketOptionCapabilitiesUseSocketNamespace) {
       }
       TEST_CHECK(errno == EPERM);
     }
+    if (!hostinet) {
+      TEST_CHECK(setsockopt(udp, SOL_SOCKET, SO_BINDTODEVICE, kLoopback,
+                            sizeof(kLoopback)) == -1 &&
+                 errno == EPERM);
+    }
+
     const int child_udp = socket(AF_INET, SOCK_DGRAM, 0);
     TEST_CHECK_SUCCESS(child_udp);
-    TEST_CHECK_SUCCESS(
-        setsockopt(child_udp, SOL_SOCKET, SO_MARK, &mark, sizeof(mark)));
+    for (int i = 0; i < 2; i++) {
+      TEST_CHECK_SUCCESS(setsockopt(child_udp, SOL_SOCKET, SO_BINDTODEVICE,
+                                    kLoopback, sizeof(kLoopback)));
+    }
+    const int new_conn = socket(AF_UNIX, SOCK_STREAM, 0);
+    TEST_CHECK_SUCCESS(new_conn);
+    TEST_CHECK_SUCCESS(connect(new_conn, AsSockAddr(&addr), sizeof(addr)));
+    const int new_accepted = accept(listener, nullptr, nullptr);
+    TEST_CHECK_SUCCESS(new_accepted);
+    for (int fd : {child_udp, new_accepted}) {
+      TEST_CHECK_SUCCESS(
+          setsockopt(fd, SOL_SOCKET, SO_MARK, &mark, sizeof(mark)));
+    }
     _exit(0);
   }));
   if (status == W_EXITCODE(kMarkAllowed, 0) &&
