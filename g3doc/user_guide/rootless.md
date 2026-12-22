@@ -50,12 +50,17 @@ standard "rootful" code paths.
 *   Save/restore functionality is not supported.
 *   Sandbox networking (Netstack) requires `passt` (`/usr/bin/passt` or
     `--passt-binary`); see [Sandbox networking with passt](#passt). Without a
-    supported `/usr/bin/passt`, bare `runsc --rootless do` warns and switches to
-    `--network=host`; explicit `--network=sandbox`, sandbox-only network flags,
-    and other commands fail unless you pass `--network=host` or
-    `--network=none`.
-*   To run without a writable cgroup, set `--ignore-cgroups`. For delegated
-    cgroups, see [Host device restrictions](#host-device-restrictions).
+    supported `/usr/bin/passt`, `runsc --rootless do` with no network flags
+    warns and switches to `--network=host`; explicit `--network=sandbox`,
+    sandbox-only network flags, and other commands fail unless you pass
+    `--network=host` or `--network=none`.
+*   `runsc do` has no cgroup-path flag and targets `/<id>` under the host cgroup
+    root, even with a delegated user subtree. If you cannot write there, pass
+    the global `--ignore-cgroups` flag before `do`. This skips all host cgroup
+    setup for the sandbox and its containers—both resource limits and device
+    rules—regardless of `--device-cgroup`, weakening isolation more than
+    `--device-cgroup=best-effort`. For runtimes with a writable delegated
+    cgroup, see [Host device restrictions](#host-device-restrictions).
 
 ### Method 2: Caller-Configured Userns (Docker / Podman)
 
@@ -88,6 +93,18 @@ non-root user and explicitly specify the user namespace mappings within the OCI
     `passt`, use `--network=host` or `--network=none`.
 
 ## Sandbox networking with passt {#passt}
+
+Install [passt](https://passt.top/) from your distribution's packages or from
+source. By default, `runsc` checks `/usr/bin/passt` (it does not search `PATH`);
+if installed elsewhere, pass its absolute path with the global
+`--passt-binary=<path>` flag:
+
+```shell
+$ runsc --rootless --ignore-cgroups do curl https://www.google.com
+```
+
+Pass `--ignore-cgroups` when your user cannot write to the host cgroup root; it
+skips host resource limits and device rules.
 
 *   The sandbox gets outbound IPv4 access only: no inbound ports and no IPv6.
     `config.json` must not set a network namespace path.

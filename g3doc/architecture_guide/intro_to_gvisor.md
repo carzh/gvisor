@@ -219,11 +219,13 @@ Hello world
 Note the use of `sudo`, which may give you pause. It's a sandboxing tool, after
 all, shouldn't it run as an unprivileged user? gVisor-sandboxed workloads *do*
 run with minimal capabilities in an isolated user namespace from the perspective
-of the host kernel. However, the sandbox setup process requires privileges,
-specifically for setting up the userspace network stack. Once the sandbox setup
-is complete, gVisor re-executes itself and drops all privileges in the process.
-This takes place before any untrusted code runs. For sandboxes that don't
-require networking, it is possible to run in rootless mode without sudo:
+of the host kernel. However, the default sandbox setup requires privileges to
+configure features like networking and cgroups. Once the sandbox setup is
+complete, gVisor re-executes itself and drops all privileges in the process.
+This takes place before any untrusted code runs. You can also run without `sudo`
+in [rootless mode](/docs/user_guide/rootless/) (see that guide for
+[networking](/docs/user_guide/rootless/#passt) and cgroup options). To test
+without networking:
 
 ```shell
 $ runsc --rootless --ignore-cgroups --network=none do echo Hello world
