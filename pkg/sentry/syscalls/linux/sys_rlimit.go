@@ -101,9 +101,9 @@ var setableLimits = map[limits.LimitType]struct{}{
 	limits.MessageQueueBytes: {},
 }
 
-func prlimit64(t *kernel.Task, resource limits.LimitType, newLim *limits.Limit) (limits.Limit, error) {
+func prlimit64(t, ot *kernel.Task, resource limits.LimitType, newLim *limits.Limit) (limits.Limit, error) {
 	if newLim == nil {
-		return t.ThreadGroup().Limits().Get(resource), nil
+		return ot.ThreadGroup().Limits().Get(resource), nil
 	}
 
 	if _, ok := setableLimits[resource]; !ok {
@@ -122,13 +122,13 @@ func prlimit64(t *kernel.Task, resource limits.LimitType, newLim *limits.Limit) 
 	// to either limit value."
 	privileged := t.HasRootCapability(linux.CAP_SYS_RESOURCE)
 
-	oldLim, err := t.ThreadGroup().Limits().Set(resource, *newLim, privileged)
+	oldLim, err := ot.ThreadGroup().Limits().Set(resource, *newLim, privileged)
 	if err != nil {
 		return limits.Limit{}, err
 	}
 
 	if resource == limits.CPU {
-		t.NotifyRlimitCPUUpdated()
+		ot.NotifyRlimitCPUUpdated()
 	}
 	return oldLim, nil
 }
@@ -145,7 +145,7 @@ func Getrlimit(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintp
 	if err != nil {
 		return 0, nil, err
 	}
-	lim, err := prlimit64(t, resource, nil)
+	lim, err := prlimit64(t, t, resource, nil)
 	if err != nil {
 		return 0, nil, err
 	}
@@ -169,7 +169,7 @@ func Setrlimit(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintp
 	if _, err := rlim.CopyIn(t, addr); err != nil {
 		return 0, nil, linuxerr.EFAULT
 	}
-	_, err = prlimit64(t, resource, rlim.toLimit())
+	_, err = prlimit64(t, t, resource, rlim.toLimit())
 	return 0, nil, err
 }
 
@@ -204,23 +204,25 @@ func Prlimit64(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintp
 	}
 
 	// "To set or get the resources of a process other than itself, the caller
-	// must have the CAP_SYS_RESOURCE capability, or the real, effective, and
-	// saved set user IDs of the target process must match the real user ID of
-	// the caller and the real, effective, and saved set group IDs of the
+	// must have the CAP_SYS_RESOURCE capability in the user namespace of the
+	// process whose resource limits are being changed, or the real, effective,
+	// and saved set user IDs of the target process must match the real user ID
+	// of the caller and the real, effective, and saved set group IDs of the
 	// target process must match the real group ID of the caller."
-	if ot != t && !t.HasCapabilityIn(linux.CAP_SYS_RESOURCE, t.PIDNamespace().UserNamespace()) {
+	if ot != t {
 		cred, tcred := t.Credentials(), ot.Credentials()
-		if cred.RealKUID != tcred.RealKUID ||
-			cred.RealKUID != tcred.EffectiveKUID ||
-			cred.RealKUID != tcred.SavedKUID ||
-			cred.RealKGID != tcred.RealKGID ||
-			cred.RealKGID != tcred.EffectiveKGID ||
-			cred.RealKGID != tcred.SavedKGID {
+		idMatch := cred.RealKUID == tcred.RealKUID &&
+			cred.RealKUID == tcred.EffectiveKUID &&
+			cred.RealKUID == tcred.SavedKUID &&
+			cred.RealKGID == tcred.RealKGID &&
+			cred.RealKGID == tcred.EffectiveKGID &&
+			cred.RealKGID == tcred.SavedKGID
+		if !idMatch && !cred.HasCapabilityIn(linux.CAP_SYS_RESOURCE, tcred.UserNamespace) {
 			return 0, nil, linuxerr.EPERM
 		}
 	}
 
-	oldLim, err := prlimit64(ot, resource, newLim)
+	oldLim, err := prlimit64(t, ot, resource, newLim)
 	if err != nil {
 		return 0, nil, err
 	}

@@ -13,8 +13,11 @@
 // limitations under the License.
 
 #include <errno.h>
+#include <fcntl.h>
 #include <linux/capability.h>
+#include <sched.h>
 #include <signal.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
@@ -23,6 +26,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <string>
 #include <vector>
 
@@ -214,6 +218,296 @@ TEST(RlimitTest, ParseProcPidLimits) {
       ASSERT_NO_ERRNO_AND_VALUE(GetContents("/proc/self/limits"));
   auto entries = ASSERT_NO_ERRNO_AND_VALUE(ParseProcLimits(proc_self_limits));
   EXPECT_EQ(entries.size(), LimitTypes.size());
+}
+
+void CloseFd(int fd) { TEST_PCHECK(close(fd) == 0 || errno == EINTR); }
+
+void WritePipeByte(int fd, char value) {
+  TEST_PCHECK(WriteFd(fd, &value, 1) == 1);
+}
+
+char ReadPipeByte(int fd) {
+  char value = 0;
+  TEST_PCHECK(ReadFd(fd, &value, 1) == 1);
+  return value;
+}
+
+void WritePipePid(int fd, pid_t pid) {
+  TEST_PCHECK(WriteFd(fd, &pid, sizeof(pid)) == sizeof(pid));
+}
+
+pid_t ReadPipePid(int fd) {
+  pid_t pid = -1;
+  TEST_PCHECK(ReadFd(fd, &pid, sizeof(pid)) == sizeof(pid));
+  return pid;
+}
+
+void WaitForChildSuccess(pid_t pid) {
+  int status = 0;
+  TEST_PCHECK(RetryEINTR(waitpid)(pid, &status, 0) == pid);
+  TEST_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
+TEST(RlimitTest, PrlimitPermitsOwnerOfTargetUserNamespace) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(CanCreateUserNamespace()));
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SETUID)));
+  const uid_t orig_euid = geteuid();
+  const uid_t other_uid = (orig_euid == 65534) ? 65533 : 65534;
+  SKIP_IF(
+      !ASSERT_NO_ERRNO_AND_VALUE(IsIDMapped("/proc/self/uid_map", other_uid)));
+
+  struct rlimit orig_rl = {};
+  ASSERT_THAT(getrlimit(RLIMIT_NOFILE, &orig_rl), SyscallSucceeds());
+  SKIP_IF(orig_rl.rlim_max < 2);
+
+  EXPECT_THAT(
+      InForkedProcess([&] {
+        // Keep euid == orig_euid so the parent owns the child's userns, while
+        // ruid != euid so the UID/GID match fails. Drop CAP_SYS_RESOURCE so
+        // the parent lacks it in its own userns.
+        TEST_PCHECK(syscall(SYS_setresuid, other_uid, orig_euid, orig_euid) ==
+                    0);
+        TEST_CHECK_NO_ERRNO(DropPermittedCapability(CAP_SYS_RESOURCE));
+
+        int ready[2] = {-1, -1};
+        int done[2] = {-1, -1};
+        TEST_PCHECK(pipe2(ready, O_CLOEXEC) == 0);
+        TEST_PCHECK(pipe2(done, O_CLOEXEC) == 0);
+
+        pid_t child = fork();
+        TEST_PCHECK(child >= 0);
+        if (child == 0) {
+          CloseFd(ready[0]);
+          CloseFd(done[1]);
+          TEST_PCHECK(unshare(CLONE_NEWUSER) == 0);
+          WritePipeByte(ready[1], 'R');
+          CloseFd(ready[1]);
+          char b = 0;
+          TEST_PCHECK(ReadFd(done[0], &b, 1) == 0);
+          CloseFd(done[0]);
+          _exit(0);
+        }
+
+        CloseFd(ready[1]);
+        CloseFd(done[0]);
+        TEST_CHECK(ReadPipeByte(ready[0]) == 'R');
+        CloseFd(ready[0]);
+
+        struct rlimit got = {};
+        TEST_PCHECK(prlimit(child, RLIMIT_NOFILE, nullptr, &got) == 0);
+        TEST_CHECK(got.rlim_max == orig_rl.rlim_max);
+
+        struct rlimit lower = {std::min(got.rlim_cur, got.rlim_max - 1),
+                               got.rlim_max - 1};
+        TEST_PCHECK(prlimit(child, RLIMIT_NOFILE, &lower, nullptr) == 0);
+
+        struct rlimit after = {};
+        TEST_PCHECK(prlimit(child, RLIMIT_NOFILE, nullptr, &after) == 0);
+        TEST_CHECK(after.rlim_max == got.rlim_max - 1);
+
+        TEST_CHECK_ERRNO(prlimit(child, RLIMIT_NOFILE, &got, nullptr), EPERM);
+
+        CloseFd(done[1]);
+        WaitForChildSuccess(child);
+      }),
+      IsPosixErrorOkAndHolds(0));
+}
+
+TEST(RlimitTest, PrlimitAcrossUserNamespaces) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(CanCreateUserNamespace()));
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SETUID)));
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SETGID)));
+  const uid_t target_uid = (getuid() == 65534) ? 65533 : 65534;
+  const gid_t target_gid = (getgid() == 65534) ? 65533 : 65534;
+  SKIP_IF(
+      !ASSERT_NO_ERRNO_AND_VALUE(IsIDMapped("/proc/self/uid_map", target_uid)));
+  SKIP_IF(
+      !ASSERT_NO_ERRNO_AND_VALUE(IsIDMapped("/proc/self/gid_map", target_gid)));
+
+  EXPECT_THAT(InForkedProcess([&] {
+                int m_to_p[2] = {-1, -1};
+                int t_to_c[2] = {-1, -1};
+                int c_to_p[2] = {-1, -1};
+                int t_done[2] = {-1, -1};
+                int c_done[2] = {-1, -1};
+                TEST_PCHECK(pipe2(m_to_p, O_CLOEXEC) == 0);
+                TEST_PCHECK(pipe2(t_to_c, O_CLOEXEC) == 0);
+                TEST_PCHECK(pipe2(c_to_p, O_CLOEXEC) == 0);
+                TEST_PCHECK(pipe2(t_done, O_CLOEXEC) == 0);
+                TEST_PCHECK(pipe2(c_done, O_CLOEXEC) == 0);
+
+                pid_t m_pid = fork();
+                TEST_PCHECK(m_pid >= 0);
+                if (m_pid == 0) {
+                  CloseFd(m_to_p[0]);
+                  CloseFd(t_to_c[1]);
+                  CloseFd(c_to_p[0]);
+                  CloseFd(t_done[0]);
+                  CloseFd(t_done[1]);
+                  CloseFd(c_done[1]);
+
+                  TEST_PCHECK(unshare(CLONE_NEWUSER | CLONE_NEWPID) == 0);
+
+                  pid_t c_pid = fork();
+                  TEST_PCHECK(c_pid >= 0);
+                  if (c_pid == 0) {
+                    CloseFd(m_to_p[1]);
+                    pid_t t_vpid = ReadPipePid(t_to_c[0]);
+                    CloseFd(t_to_c[0]);
+
+                    struct rlimit rl = {};
+                    TEST_CHECK_ERRNO(
+                        prlimit(t_vpid, RLIMIT_NOFILE, nullptr, &rl), EPERM);
+                    struct rlimit zero_rl = {0, 0};
+                    TEST_CHECK_ERRNO(
+                        prlimit(t_vpid, RLIMIT_CORE, &zero_rl, nullptr), EPERM);
+
+                    WritePipeByte(c_to_p[1], 'D');
+                    CloseFd(c_to_p[1]);
+                    char b = 0;
+                    TEST_PCHECK(ReadFd(c_done[0], &b, 1) == 0);
+                    CloseFd(c_done[0]);
+                    _exit(0);
+                  }
+
+                  CloseFd(t_to_c[0]);
+                  CloseFd(c_to_p[1]);
+                  CloseFd(c_done[0]);
+                  WritePipePid(m_to_p[1], c_pid);
+                  CloseFd(m_to_p[1]);
+                  WaitForChildSuccess(c_pid);
+                  _exit(0);
+                }
+
+                CloseFd(m_to_p[1]);
+                CloseFd(t_to_c[0]);
+                CloseFd(c_to_p[1]);
+                CloseFd(c_done[0]);
+
+                pid_t c_outer_pid = ReadPipePid(m_to_p[0]);
+                CloseFd(m_to_p[0]);
+
+                char ns_path[64];
+                int len = snprintf(ns_path, sizeof(ns_path), "/proc/%d/ns/pid",
+                                   c_outer_pid);
+                TEST_CHECK(len > 0 && len < static_cast<int>(sizeof(ns_path)));
+                int pidns_fd = RetryEINTR(open)(ns_path, O_RDONLY | O_CLOEXEC);
+                TEST_PCHECK(pidns_fd >= 0);
+
+                // Entering child pidns updates only childPIDNamespace for the
+                // next fork.
+                TEST_PCHECK(setns(pidns_fd, CLONE_NEWPID) == 0);
+                CloseFd(pidns_fd);
+
+                pid_t t_pid = fork();
+                TEST_PCHECK(t_pid >= 0);
+                if (t_pid == 0) {
+                  CloseFd(c_to_p[0]);
+                  CloseFd(c_done[1]);
+                  CloseFd(t_done[1]);
+                  TEST_PCHECK(syscall(SYS_setresgid, target_gid, target_gid,
+                                      target_gid) == 0);
+                  TEST_PCHECK(syscall(SYS_setresuid, target_uid, target_uid,
+                                      target_uid) == 0);
+                  WritePipePid(t_to_c[1], getpid());
+                  CloseFd(t_to_c[1]);
+                  char b = 0;
+                  TEST_PCHECK(ReadFd(t_done[0], &b, 1) == 0);
+                  CloseFd(t_done[0]);
+                  _exit(0);
+                }
+
+                CloseFd(t_to_c[1]);
+                CloseFd(t_done[0]);
+
+                TEST_CHECK(ReadPipeByte(c_to_p[0]) == 'D');
+                CloseFd(c_to_p[0]);
+
+                // Release and reap T before PID 1 C exits, avoiding SIGKILL on
+                // T.
+                CloseFd(t_done[1]);
+                WaitForChildSuccess(t_pid);
+                CloseFd(c_done[1]);
+                WaitForChildSuccess(m_pid);
+              }),
+              IsPosixErrorOkAndHolds(0));
+}
+
+TEST(RlimitTest, PrlimitUsesCallerCapToRaiseHardLimit) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_RESOURCE)));
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(InInitialUserNamespace()));
+
+  struct rlimit orig_rl = {};
+  ASSERT_THAT(getrlimit(RLIMIT_NOFILE, &orig_rl), SyscallSucceeds());
+  SKIP_IF(orig_rl.rlim_max < 2);
+  const struct rlimit lower_rl = {
+      std::min(orig_rl.rlim_cur, orig_rl.rlim_max - 1),
+      orig_rl.rlim_max - 1,
+  };
+
+  // Subcase A: An unprivileged sibling thread can read limits via matching IDs
+  // but cannot raise the shared hard limit through the privileged main TID.
+  {
+    ASSERT_THAT(setrlimit(RLIMIT_NOFILE, &lower_rl), SyscallSucceeds());
+    auto restore = Cleanup([&] {
+      EXPECT_THAT(setrlimit(RLIMIT_NOFILE, &orig_rl), SyscallSucceeds());
+    });
+    const pid_t main_tid = syscall(SYS_gettid);
+    ScopedThread([&] {
+      ASSERT_NO_ERRNO(DropPermittedCapability(CAP_SYS_RESOURCE));
+      struct rlimit got = {};
+      EXPECT_THAT(prlimit(main_tid, RLIMIT_NOFILE, nullptr, &got),
+                  SyscallSucceeds());
+      EXPECT_EQ(got.rlim_max, lower_rl.rlim_max);
+      EXPECT_THAT(prlimit(main_tid, RLIMIT_NOFILE, &orig_rl, nullptr),
+                  SyscallFailsWithErrno(EPERM));
+    }).Join();
+    struct rlimit got = {};
+    EXPECT_THAT(getrlimit(RLIMIT_NOFILE, &got), SyscallSucceeds());
+    EXPECT_EQ(got.rlim_max, lower_rl.rlim_max);
+  }
+
+  // Subcase B: A privileged caller in the initial user namespace can raise an
+  // unprivileged target process's hard limit.
+  EXPECT_THAT(
+      InForkedProcess([&] {
+        int ready[2] = {-1, -1};
+        int done[2] = {-1, -1};
+        TEST_PCHECK(pipe2(ready, O_CLOEXEC) == 0);
+        TEST_PCHECK(pipe2(done, O_CLOEXEC) == 0);
+
+        pid_t ot = fork();
+        TEST_PCHECK(ot >= 0);
+        if (ot == 0) {
+          CloseFd(ready[0]);
+          CloseFd(done[1]);
+          TEST_CHECK_NO_ERRNO(DropPermittedCapability(CAP_SYS_RESOURCE));
+          TEST_PCHECK(setrlimit(RLIMIT_NOFILE, &lower_rl) == 0);
+          WritePipeByte(ready[1], 'R');
+          CloseFd(ready[1]);
+          char b = 0;
+          TEST_PCHECK(ReadFd(done[0], &b, 1) == 0);
+          CloseFd(done[0]);
+          _exit(0);
+        }
+
+        CloseFd(ready[1]);
+        CloseFd(done[0]);
+        TEST_CHECK(ReadPipeByte(ready[0]) == 'R');
+        CloseFd(ready[0]);
+
+        struct rlimit old_rl = {};
+        TEST_PCHECK(prlimit(ot, RLIMIT_NOFILE, &orig_rl, &old_rl) == 0);
+        TEST_CHECK(old_rl.rlim_max == lower_rl.rlim_max);
+        struct rlimit got = {};
+        TEST_PCHECK(prlimit(ot, RLIMIT_NOFILE, nullptr, &got) == 0);
+        TEST_CHECK(got.rlim_max == orig_rl.rlim_max);
+
+        CloseFd(done[1]);
+        WaitForChildSuccess(ot);
+      }),
+      IsPosixErrorOkAndHolds(0));
 }
 
 }  // namespace
